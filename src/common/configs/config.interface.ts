@@ -2,7 +2,8 @@ export interface Config {
   nest: NestConfig;
   cors: CorsConfig;
   swagger: SwaggerConfig;
-  graphql: GraphqlConfig;
+  gateway: GatewayConfig;
+  summary: SummaryConfig;
   security: SecurityConfig;
 }
 
@@ -22,15 +23,22 @@ export interface SwaggerConfig {
   path: string;
 }
 
-export interface GraphqlConfig {
-  playgroundEnabled: boolean;
-  debug: boolean;
-  schemaDestination: string;
-  sortSchema: boolean;
+export interface SecurityConfig {
+  keyEncryptSecret: string;
 }
 
-export interface SecurityConfig {
-  expiresIn: string;
-  refreshIn: string;
-  bcryptSaltOrRound: string | number;
+export interface GatewayConfig {
+  requestTimeoutMs: number;
+  retryCount: number;
+  retryBackoffMs: number;
+  defaultRecentMessages: number;
+}
+
+export interface SummaryConfig {
+  enabled: boolean;
+  triggerTokens: number;
+  triggerMessages: number;
+  model: string;
+  maxTokens: number;
+  keepRecentTurns: number;
 }

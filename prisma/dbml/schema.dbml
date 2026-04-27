@@ -2,32 +2,115 @@
 //// THIS FILE WAS AUTOMATICALLY GENERATED (DO NOT MODIFY)
 //// ------------------------------------------------------
 
-Table User {
+Table llm_keys {
   id String [pk]
+  provider String [not null]
+  apiKeyCipher String [not null]
+  apiKeyMask String [not null]
+  status KeyStatus [not null, default: 'active']
+  weight Int [not null, default: 1]
+  healthScore Float [not null, default: 100]
+  lastError String
+  cooldownUntil DateTime
+  rpmLimit Int
+  tpmLimit Int
+  dailyLimit Int
+  dailyUsed Int [not null, default: 0]
+  failCount Int [not null, default: 0]
+  lastUsedAt DateTime
   createdAt DateTime [default: `now()`, not null]
   updatedAt DateTime [not null]
-  email String [unique, not null]
-  password String [not null]
-  firstname String
-  lastname String
-  posts Post [not null]
-  role Role [not null]
+  usageLogs usage_logs [not null]
+  healthEvents key_health_events [not null]
 }
 
-Table Post {
+Table conversations {
   id String [pk]
+  tenantId String
+  userId String
+  stickyKeyId String
+  summaryText String
+  summaryUpdatedAt DateTime
   createdAt DateTime [default: `now()`, not null]
   updatedAt DateTime [not null]
-  published Boolean [not null]
-  title String [not null]
-  content String
-  author User
-  authorId String
+  messages messages [not null]
+  usageLogs usage_logs [not null]
 }
 
-Enum Role {
-  ADMIN
-  USER
+Table messages {
+  id String [pk]
+  conversationId String [not null]
+  role MessageRole [not null]
+  content String [not null]
+  tokenUsage Int
+  model String
+  provider String
+  createdAt DateTime [default: `now()`, not null]
+  conversation conversations [not null]
 }
 
-Ref: Post.authorId > User.id
+Table usage_logs {
+  id String [pk]
+  requestId String [not null]
+  idempotencyKey String [unique]
+  tenantId String
+  userId String
+  conversationId String
+  keyId String
+  provider String [not null]
+  model String [not null]
+  promptTokens Int [not null, default: 0]
+  completionTokens Int [not null, default: 0]
+  totalTokens Int [not null, default: 0]
+  latencyMs Int [not null, default: 0]
+  statusCode Int [not null]
+  degraded Boolean [not null, default: false]
+  errorCode String
+  createdAt DateTime [default: `now()`, not null]
+  conversation conversations
+  key llm_keys
+}
+
+Table key_health_events {
+  id String [pk]
+  keyId String [not null]
+  provider String [not null]
+  eventType HealthEventType [not null]
+  statusCode Int
+  errorCode String
+  message String
+  backoffSeconds Int
+  createdAt DateTime [default: `now()`, not null]
+  key llm_keys [not null]
+}
+
+Enum KeyStatus {
+  active
+  cooldown
+  disabled
+}
+
+Enum MessageRole {
+  user
+  assistant
+  system
+  summary
+}
+
+Enum HealthEventType {
+  success
+  rate_limited
+  unauthorized
+  upstream_error
+  timeout
+  manual_disable
+  recovered
+}
+
+Ref: messages.conversationId > conversations.id [delete: Cascade]
+
+Ref: usage_logs.conversationId > conversations.id [delete: Set Null]
+
+Ref: usage_logs.keyId > llm_keys.id [delete: Set Null]
+
+Ref: key_health_events.keyId > llm_keys.id [delete: Cascade]

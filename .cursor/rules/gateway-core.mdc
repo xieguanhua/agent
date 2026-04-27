@@ -1,0 +1,12 @@
+---
+description: LLM 网关核心开发规则
+alwaysApply: true
+---
+
+# LLM Gateway Core Rules
+
+- 所有核心函数必须包含中文注释，解释关键设计原因而非重复代码表面含义。
+- 统一错误码：仅使用 `RATE_LIMITED`、`UPSTREAM_TIMEOUT`、`KEY_UNAVAILABLE`、`INVALID_REQUEST`、`INTERNAL_ERROR`、`UNAUTHORIZED_KEY`。
+- 日志中禁止输出明文 `api_key`、完整 prompt、完整响应内容，必须脱敏或截断。
+- 对外接口必须保证幂等与可重试：写入前检查 `Idempotency-Key` 或请求哈希。
+- 429 触发 key 冷却，401/403 直接禁用并记录告警事件，5xx/超时短重试后切换 key。

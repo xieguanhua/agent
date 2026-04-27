@@ -13,13 +13,13 @@ import type {
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
-  // Validation
+  // 开启全局参数校验，保证请求参数一致性。
   app.useGlobalPipes(new ValidationPipe());
 
-  // enable shutdown hook
+  // 开启优雅停机，避免发布时中断未完成请求。
   app.enableShutdownHooks();
 
-  // Prisma Client Exception Filter for unhandled exceptions
+  // 捕获 Prisma 未处理异常，统一转换为 HTTP 错误。
   const { httpAdapter } = app.get(HttpAdapterHost);
   app.useGlobalFilters(new PrismaClientExceptionFilter(httpAdapter));
 
@@ -28,7 +28,7 @@ async function bootstrap() {
   const corsConfig = configService.get<CorsConfig>('cors');
   const swaggerConfig = configService.get<SwaggerConfig>('swagger');
 
-  // Swagger Api
+  // 开启 Swagger 文档与 JSON 导出，供联调与自动化校验使用。
   if (swaggerConfig.enabled) {
     const options = new DocumentBuilder()
       .setTitle(swaggerConfig.title || 'Nestjs')
@@ -38,9 +38,12 @@ async function bootstrap() {
     const document = SwaggerModule.createDocument(app, options);
 
     SwaggerModule.setup(swaggerConfig.path || 'api', app, document);
+    app.getHttpAdapter().get(`${swaggerConfig.path || 'docs'}-json`, (_req, res) => {
+      res.json(document);
+    });
   }
 
-  // Cors
+  // 按配置决定是否允许跨域请求。
   if (corsConfig.enabled) {
     app.enableCors();
   }

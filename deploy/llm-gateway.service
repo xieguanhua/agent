@@ -1,0 +1,17 @@
+[Unit]
+Description=LLM Gateway Service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/llm-gateway
+ExecStart=/usr/bin/node /opt/llm-gateway/dist/main.js
+Restart=always
+RestartSec=5
+Environment=NODE_ENV=production
+Environment=PORT=3000
+User=www-data
+Group=www-data
+
+[Install]
+WantedBy=multi-user.target

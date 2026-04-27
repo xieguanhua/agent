@@ -1,0 +1,11 @@
+---
+description: 长对话摘要环境变量规则
+alwaysApply: true
+---
+
+# Summary Environment Rules
+
+- 长会话摘要必须由环境变量控制，不允许硬编码阈值。
+- 最低要求变量：`SUMMARY_ENABLED`、`SUMMARY_TRIGGER_TOKENS`、`SUMMARY_TRIGGER_MESSAGES`、`SUMMARY_MODEL`、`SUMMARY_MAX_TOKENS`、`SUMMARY_KEEP_RECENT_TURNS`。
+- 当会话超过 token 或消息阈值时必须触发摘要并持久化，切换 key 后仍可恢复语义上下文。
+- 任何摘要逻辑变更都要同步更新 `.env.example` 与 Swagger 示例说明。

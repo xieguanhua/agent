@@ -12,30 +12,126 @@ generator dbml {
   provider = "prisma-dbml-generator"
 }
 
-model User {
-  id        String   @id @default(cuid())
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  email     String   @unique
-  password  String
-  firstname String?
-  lastname  String?
-  posts     Post[]
-  role      Role
+model LlmKey {
+  id             String       @id @default(cuid())
+  provider       String
+  apiKeyCipher   String       @map("api_key_cipher")
+  apiKeyMask     String       @map("api_key_mask")
+  status         KeyStatus    @default(active)
+  weight         Int          @default(1)
+  healthScore    Float        @default(100) @map("health_score")
+  lastError      String?      @map("last_error")
+  cooldownUntil  DateTime?    @map("cooldown_until")
+  rpmLimit       Int?         @map("rpm_limit")
+  tpmLimit       Int?         @map("tpm_limit")
+  dailyLimit     Int?         @map("daily_limit")
+  dailyUsed      Int          @default(0) @map("daily_used")
+  failCount      Int          @default(0) @map("fail_count")
+  lastUsedAt     DateTime?    @map("last_used_at")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+  usageLogs      UsageLog[]
+  healthEvents   KeyHealthEvent[]
+
+  @@index([provider, status], map: "idx_llm_keys_provider_status")
+  @@index([cooldownUntil], map: "idx_llm_keys_cooldown_until")
+  @@map("llm_keys")
 }
 
-model Post {
-  id        String   @id @default(cuid())
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  published Boolean
-  title     String
-  content   String?
-  author    User?    @relation(fields: [authorId], references: [id])
-  authorId  String?
+model Conversation {
+  id               String       @id
+  tenantId         String?      @map("tenant_id")
+  userId           String?      @map("user_id")
+  stickyKeyId      String?      @map("sticky_key_id")
+  summaryText      String?      @map("summary_text")
+  summaryUpdatedAt DateTime?    @map("summary_updated_at")
+  createdAt        DateTime     @default(now()) @map("created_at")
+  updatedAt        DateTime     @updatedAt @map("updated_at")
+  messages         Message[]
+  usageLogs        UsageLog[]
+
+  @@index([tenantId], map: "idx_conversations_tenant_id")
+  @@index([userId], map: "idx_conversations_user_id")
+  @@map("conversations")
 }
 
-enum Role {
-  ADMIN
-  USER
+model Message {
+  id             String           @id @default(cuid())
+  conversationId String           @map("conversation_id")
+  role           MessageRole
+  content        String
+  tokenUsage     Int?             @map("token_usage")
+  model          String?
+  provider       String?
+  createdAt      DateTime         @default(now()) @map("created_at")
+  conversation   Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt], map: "idx_messages_conversation_created_at")
+  @@map("messages")
+}
+
+model UsageLog {
+  id              String          @id @default(cuid())
+  requestId       String          @map("request_id")
+  idempotencyKey  String?         @map("idempotency_key")
+  tenantId        String?         @map("tenant_id")
+  userId          String?         @map("user_id")
+  conversationId  String?         @map("conversation_id")
+  keyId           String?         @map("key_id")
+  provider        String
+  model           String
+  promptTokens    Int             @default(0) @map("prompt_tokens")
+  completionTokens Int            @default(0) @map("completion_tokens")
+  totalTokens     Int             @default(0) @map("total_tokens")
+  latencyMs       Int             @default(0) @map("latency_ms")
+  statusCode      Int             @map("status_code")
+  degraded        Boolean         @default(false)
+  errorCode       String?         @map("error_code")
+  createdAt       DateTime        @default(now()) @map("created_at")
+  conversation    Conversation?   @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  key             LlmKey?         @relation(fields: [keyId], references: [id], onDelete: SetNull)
+
+  @@unique([idempotencyKey], map: "uq_usage_logs_idempotency_key")
+  @@index([createdAt], map: "idx_usage_logs_created_at")
+  @@index([provider, model], map: "idx_usage_logs_provider_model")
+  @@map("usage_logs")
+}
+
+model KeyHealthEvent {
+  id            String       @id @default(cuid())
+  keyId          String       @map("key_id")
+  provider       String
+  eventType      HealthEventType @map("event_type")
+  statusCode     Int?         @map("status_code")
+  errorCode      String?      @map("error_code")
+  message        String?
+  backoffSeconds Int?         @map("backoff_seconds")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  key            LlmKey       @relation(fields: [keyId], references: [id], onDelete: Cascade)
+
+  @@index([keyId, createdAt], map: "idx_key_health_events_key_id_created_at")
+  @@map("key_health_events")
+}
+
+enum KeyStatus {
+  active
+  cooldown
+  disabled
+}
+
+enum MessageRole {
+  user
+  assistant
+  system
+  summary
+}
+
+enum HealthEventType {
+  success
+  rate_limited
+  unauthorized
+  upstream_error
+  timeout
+  manual_disable
+  recovered
 }

@@ -41,6 +41,7 @@
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
+    "test:integration": "jest --config ./test/jest-e2e.json",
     "start:db": "npm run migrate:up && npm run prisma:generate && npm run seed",
     "seed": "prisma db seed",
     "postinstall": "npm run prisma:generate",
@@ -53,6 +54,7 @@
   "dependencies": {
     "@apollo/server": "^4.7.5",
     "@devoxa/prisma-relay-cursor-connection": "2.2.3",
+    "@fastify/reply-from": "^11.0.1",
     "@nestjs/apollo": "12.0.7",
     "@nestjs/common": "10.1.0",
     "@nestjs/config": "3.0.0",
@@ -63,6 +65,7 @@
     "@nestjs/platform-express": "10.1.0",
     "@nestjs/swagger": "7.1.2",
     "@prisma/client": "^5.0.0",
+    "axios": "^1.11.0",
     "bcrypt": "5.1.0",
     "class-transformer": "0.5.1",
     "class-validator": "0.13.2",
@@ -73,6 +76,10 @@
     "passport": "0.6.0",
     "passport-jwt": "4.0.1",
     "reflect-metadata": "0.1.13",
+    "ioredis": "^5.7.0",
+    "pino": "^9.9.0",
+    "pino-http": "^10.5.0",
+    "prom-client": "^15.1.3",
     "rxjs": "7.8.1"
   },
   "devDependencies": {
