@@ -1,9 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { TextAreaRef } from 'antd/es/input/TextArea';
+import {
+  Button,
+  Card,
+  Empty,
+  Input,
+  List,
+  Select,
+  Space,
+  Spin,
+  Tag,
+  Typography,
+  message,
+} from 'antd';
 import { api } from '../api/client';
+import type { ConversationSummary } from '../api/client';
 
 interface Props {
   onError: (msg: string) => void;
+  activeConversationId: string;
+  onSelectConversation: (id: string) => void;
 }
 
 interface ChatItem {
@@ -106,8 +122,11 @@ const MODEL_OPTIONS = [
 ] as const;
 const CUSTOM_OPTION = '__custom__';
 
-export function ChatTestPage({ onError }: Props) {
-  const [conversationId, setConversationId] = useState('');
+export function ChatTestPage({ onError, activeConversationId, onSelectConversation }: Props) {
+  const [messageApi, contextHolder] = message.useMessage();
+  const [conversationId, setConversationId] = useState(activeConversationId);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [conversationLoading, setConversationLoading] = useState(false);
   const [provider, setProvider] = useState('');
   const [providerOptions, setProviderOptions] = useState<string[]>([]);
   const [model, setModel] = useState('gemini-1.5-flash');
@@ -116,15 +135,34 @@ export function ChatTestPage({ onError }: Props) {
   const [input, setInput] = useState('');
   const [history, setHistory] = useState<ChatItem[]>([]);
   const [sending, setSending] = useState(false);
-  const [statusHint, setStatusHint] = useState('');
-  const [copied, setCopied] = useState(false);
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const [messageLoading, setMessageLoading] = useState(false);
+  const inputRef = useRef<TextAreaRef | null>(null);
 
   const filteredModels = useMemo(() => {
     const keyword = modelSearch.trim().toLowerCase();
     if (!keyword) return MODEL_OPTIONS;
     return MODEL_OPTIONS.filter((item) => item.toLowerCase().includes(keyword));
   }, [modelSearch]);
+
+  const loadConversations = async () => {
+    try {
+      setConversationLoading(true);
+      const rows = await api.listConversations(100);
+      setConversations(rows);
+      if (!activeConversationId && rows.length > 0) {
+        onSelectConversation(rows[0].id);
+      }
+    } catch (error) {
+      const err = error as { code?: string; message?: string };
+      onError(`${err.code || 'LIST_CONVERSATIONS_FAILED'}: ${err.message || '加载会话列表失败'}`);
+    } finally {
+      setConversationLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadConversations();
+  }, []);
 
   useEffect(() => {
     const loadProviders = async () => {
@@ -142,11 +180,41 @@ export function ChatTestPage({ onError }: Props) {
     void loadProviders();
   }, [onError]);
 
+  useEffect(() => {
+    setConversationId(activeConversationId);
+    if (!activeConversationId) {
+      setHistory([]);
+      return;
+    }
+    const loadMessages = async () => {
+      try {
+        setMessageLoading(true);
+        const messages = await api.getConversationMessages(activeConversationId, 200);
+        setHistory(
+          messages
+            .filter((item) => item.role === 'user' || item.role === 'assistant')
+            .map((item) => ({
+              role: item.role as 'user' | 'assistant',
+              content: item.content,
+            })),
+        );
+      } catch (error) {
+        const err = error as { code?: string; message?: string };
+        onError(`${err.code || 'LOAD_MESSAGES_FAILED'}: ${err.message || '加载会话消息失败'}`);
+      } finally {
+        setMessageLoading(false);
+      }
+    };
+    void loadMessages();
+  }, [activeConversationId, onError]);
+
   const ensureConversation = async () => {
     if (conversationId) return conversationId;
     const result = await api.createConversation();
     setConversationId(result.data.id);
-    setStatusHint('已自动创建会话 ID，可继续多轮对话。');
+    onSelectConversation(result.data.id);
+    messageApi.success('已自动创建会话');
+    await loadConversations();
     return result.data.id;
   };
 
@@ -154,34 +222,45 @@ export function ChatTestPage({ onError }: Props) {
     if (!input.trim() || !provider.trim() || !model.trim()) return;
     try {
       setSending(true);
-      setStatusHint('');
       const cid = await ensureConversation();
       const userText = input;
       setInput('');
-      setHistory((prev) => [...prev, { role: 'user', content: userText }]);
+      setHistory((prev) => [
+        ...prev,
+        { role: 'user', content: userText },
+        { role: 'assistant', content: '' },
+      ]);
 
-      const response = await api.sendChat({
-        conversation_id: cid,
-        model,
-        stream: false,
-        messages: [{ role: 'user', content: userText }],
-      });
-      const assistant = response.choices?.[0]?.message?.content || '(空响应)';
-      setHistory((prev) => [...prev, { role: 'assistant', content: assistant }]);
-      setStatusHint('发送成功');
+      await api.sendChatStream(
+        {
+          conversation_id: cid,
+          model,
+          stream: true,
+          messages: [{ role: 'user', content: userText }],
+        },
+        (delta) => {
+          setHistory((prev) => {
+            const next = [...prev];
+            for (let i = next.length - 1; i >= 0; i -= 1) {
+              if (next[i].role === 'assistant') {
+                next[i] = { ...next[i], content: `${next[i].content}${delta}` };
+                break;
+              }
+            }
+            return next;
+          });
+        },
+      );
+      messageApi.success('发送成功');
+      await loadConversations();
     } catch (error) {
       const err = error as { code?: string; message?: string };
       onError(`${err.code || 'CHAT_FAILED'}: ${err.message || '对话调用失败'}`);
-      setStatusHint('发送失败，请检查 Key、Provider 与 Model 是否匹配。');
+      messageApi.error('发送失败，请检查 Key、Provider 与 Model 是否匹配。');
     } finally {
       setSending(false);
       inputRef.current?.focus();
     }
-  };
-
-  const onSend = async (event: FormEvent) => {
-    event.preventDefault();
-    await sendMessage();
   };
 
   const onModelSelectChange = (value: string) => {
@@ -191,126 +270,130 @@ export function ChatTestPage({ onError }: Props) {
     }
   };
 
-  const copyConversationId = async () => {
-    if (!conversationId) return;
-    await navigator.clipboard.writeText(conversationId);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+  const createConversation = async () => {
+    const result = await api.createConversation();
+    onSelectConversation(result.data.id);
+    setConversationId(result.data.id);
+    await loadConversations();
   };
 
-  const clearHistory = () => {
-    setHistory([]);
-    setStatusHint('已清空当前会话视图（不会删除数据库历史）。');
+  const selectConversation = (id: string) => {
+    onSelectConversation(id);
+    setConversationId(id);
   };
 
   const canSend = Boolean(input.trim() && provider.trim() && model.trim()) && !sending;
 
   return (
-    <div className="panel">
-      <div className="panel-head">
-        <h2>对话测试</h2>
-        <div className="panel-head-actions">
-          <button type="button" onClick={clearHistory} disabled={!history.length}>
-            清空视图
-          </button>
-          <button type="button" onClick={() => inputRef.current?.focus()}>
-            聚焦输入框
-          </button>
-        </div>
-      </div>
-
-      {statusHint ? <div className="hint-banner">{statusHint}</div> : null}
-
-      <div className="grid chat-config-grid">
-        <label>
-          Conversation ID（可选）
-          <input
-            value={conversationId}
-            onChange={(e) => setConversationId(e.target.value)}
-            placeholder="留空时自动创建"
-          />
-          <div className="inline-actions">
-            <button type="button" onClick={copyConversationId} disabled={!conversationId}>
-              {copied ? '已复制' : '复制'}
-            </button>
-          </div>
-        </label>
-        <label>
-          Provider
-          <select
-            value={provider}
-            onChange={(e) => setProvider(e.target.value)}
-            disabled={providerOptions.length === 0}
-          >
-            {providerOptions.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-            {providerOptions.length === 0 ? <option value="">暂无 Provider（先新增 Key）</option> : null}
-          </select>
-        </label>
-        <label>
-          Model（支持搜索）
-          <input
-            value={modelSearch}
-            onChange={(e) => setModelSearch(e.target.value)}
-            placeholder="搜索模型，如 gpt / gemini / claude"
-          />
-          <select value={modelSelect} onChange={(e) => onModelSelectChange(e.target.value)}>
-            {filteredModels.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-            {filteredModels.length === 0 ? (
-              <option value="" disabled>
-                无匹配结果，请使用自定义输入
-              </option>
-            ) : null}
-            <option value={CUSTOM_OPTION}>自定义输入...</option>
-          </select>
-          <small className="hint">候选数量：{filteredModels.length}</small>
-          {modelSelect === CUSTOM_OPTION ? (
-            <input
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              placeholder="输入任意 model"
+    <>
+      {contextHolder}
+      <div className="chat-layout">
+        <Card
+          title="会话列表"
+          extra={
+            <Button size="small" onClick={createConversation}>
+              新建
+            </Button>
+          }
+          className="chat-sider-card"
+        >
+          <Spin spinning={conversationLoading}>
+            <List
+              dataSource={conversations}
+              locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无会话" /> }}
+              renderItem={(item) => (
+                <List.Item
+                  className={item.id === activeConversationId ? 'conversation-item active' : 'conversation-item'}
+                  onClick={() => selectConversation(item.id)}
+                >
+                  <List.Item.Meta
+                    title={item.id.slice(0, 12)}
+                    description={item.summaryText || '暂无摘要'}
+                  />
+                </List.Item>
+              )}
             />
-          ) : null}
-        </label>
-      </div>
+          </Spin>
+        </Card>
 
-      <form onSubmit={onSend} className="chat-form">
-        <textarea
-          ref={inputRef}
-          rows={4}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="输入测试问题，按 Enter 可提交（Shift + Enter 换行）"
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              if (canSend) {
-                void sendMessage();
-              }
-            }
-          }}
-        />
-        <button type="submit" disabled={!canSend}>
-          {sending ? '发送中...' : '发送'}
-        </button>
-      </form>
-
-      <div className="chat-box">
-        {!history.length ? <p className="empty-state">暂无对话，先发送一条消息开始测试。</p> : null}
-        {history.map((item, idx) => (
-          <div key={`${item.role}-${idx}`} className={`msg ${item.role}`}>
-            <strong>{item.role === 'user' ? '用户' : '助手'}：</strong>
-            <span>{item.content}</span>
+        <Card
+          title="对话测试"
+          className="chat-main-card"
+          extra={<Typography.Text type="secondary">Conversation: {conversationId || '自动创建'}</Typography.Text>}
+        >
+          <div className="chat-config-bar">
+            <Space wrap>
+              <span>Provider</span>
+              <Select
+                style={{ minWidth: 140 }}
+                value={provider}
+                onChange={setProvider}
+                options={providerOptions.map((item) => ({ label: item, value: item }))}
+              />
+            </Space>
+            <Space wrap>
+              <span>Model</span>
+              <Input
+                style={{ width: 260 }}
+                value={modelSearch}
+                onChange={(e) => setModelSearch(e.target.value)}
+                placeholder="搜索模型"
+              />
+              <Select
+                style={{ width: 280 }}
+                value={modelSelect}
+                onChange={onModelSelectChange}
+                options={[
+                  ...filteredModels.map((item) => ({ label: item, value: item })),
+                  { label: '自定义输入...', value: CUSTOM_OPTION },
+                ]}
+              />
+              {modelSelect === CUSTOM_OPTION ? (
+                <Input
+                  style={{ width: 260 }}
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder="输入任意 model"
+                />
+              ) : null}
+            </Space>
           </div>
-        ))}
+
+          <div className="chat-message-list">
+            {messageLoading ? <Spin /> : null}
+            {!messageLoading && history.length === 0 ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无消息，发送一条开始对话" />
+            ) : null}
+            {history.map((item, idx) => (
+              <div key={`${item.role}-${idx}`} className={`chat-bubble ${item.role}`}>
+                <Tag color={item.role === 'user' ? 'blue' : 'green'}>
+                  {item.role === 'user' ? '用户' : '助手'}
+                </Tag>
+                <div>{item.content || (sending && item.role === 'assistant' ? '...' : '')}</div>
+              </div>
+            ))}
+          </div>
+
+          <Space.Compact style={{ width: '100%', marginTop: 12 }}>
+            <Input.TextArea
+              ref={inputRef}
+              rows={2}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="输入消息，Enter发送，Shift+Enter换行"
+              onPressEnter={(e) => {
+                if (!e.shiftKey) {
+                  e.preventDefault();
+                  if (canSend) void sendMessage();
+                }
+              }}
+            />
+            <Button type="primary" loading={sending} disabled={!canSend} onClick={() => void sendMessage()}>
+              发送
+            </Button>
+          </Space.Compact>
+        </Card>
       </div>
-    </div>
+    </>
   );
 }

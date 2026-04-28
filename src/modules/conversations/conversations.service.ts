@@ -34,6 +34,22 @@ export class ConversationsService {
   }
 
   /**
+   * 查询会话列表，按最近更新时间倒序，供前端左侧会话导航展示。
+   */
+  async listConversations(limit: number) {
+    return this.prisma.conversation.findMany({
+      orderBy: { updatedAt: 'desc' },
+      take: limit,
+      select: {
+        id: true,
+        summaryText: true,
+        updatedAt: true,
+        createdAt: true,
+      },
+    });
+  }
+
+  /**
    * 追加消息时使用事务，确保与其他写入动作一致提交。
    */
   async appendMessage(payload: {

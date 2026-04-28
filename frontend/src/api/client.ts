@@ -51,6 +51,13 @@ export interface ModelListResponse {
   models: string[];
 }
 
+export interface ConversationSummary {
+  id: string;
+  summaryText?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export const api = {
   listKeys: async () => {
     const result = await request<{ data: AdminKey[] }>('/v1/admin/keys');
@@ -101,6 +108,55 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+  sendChatStream: async (
+    payload: {
+      conversation_id: string;
+      model: string;
+      stream: boolean;
+      messages: ChatMessage[];
+    },
+    onDelta: (delta: string) => void,
+  ) => {
+    const response = await fetch(`${API_BASE_URL}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, stream: true }),
+    });
+
+    if (!response.ok) {
+      const text = await response.text();
+      const body = text ? JSON.parse(text) : {};
+      const error: ApiError = {
+        code: body?.error?.code || 'UNKNOWN_ERROR',
+        message: body?.error?.message || `请求失败: ${response.status}`,
+      };
+      throw error;
+    }
+
+    if (!response.body) return;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split('\n\n');
+      buffer = events.pop() || '';
+
+      for (const event of events) {
+        const line = event
+          .split('\n')
+          .find((item) => item.startsWith('data:'));
+        if (!line) continue;
+        const data = line.replace(/^data:\s*/, '').trim();
+        if (data === '[DONE]') return;
+        const parsed = JSON.parse(data) as { delta?: string };
+        if (parsed.delta) onDelta(parsed.delta);
+      }
+    }
+  },
   listModels: async (provider?: string) => {
     const query = provider ? `?provider=${encodeURIComponent(provider)}` : '';
     const result = await request<{ data: ModelListResponse }>(`/v1/chat/models${query}`);
@@ -108,6 +164,12 @@ export const api = {
   },
   listProviders: async () => {
     const result = await request<{ data: string[] }>('/v1/chat/providers');
+    return result.data;
+  },
+  listConversations: async (limit = 100) => {
+    const result = await request<{ data: ConversationSummary[] }>(
+      `/v1/conversations?limit=${limit}`,
+    );
     return result.data;
   },
   getConversationMessages: async (conversationId: string, limit = 100) => {

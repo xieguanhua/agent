@@ -24,10 +24,15 @@ export class ChatController {
     const result = await this.chatService.complete(dto, requestId);
 
     if (dto.stream) {
-      // 这里给出 SSE 骨架，生产中可替换为逐 token 推送。
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
-      res.write(`data: ${JSON.stringify({ id: result.id, delta: result.choices[0].message.content })}\n\n`);
+      res.setHeader('Connection', 'keep-alive');
+      const content = result.choices[0].message.content || '';
+      const chunks = this.chunkText(content, 16);
+      for (const chunk of chunks) {
+        res.write(`data: ${JSON.stringify({ id: result.id, delta: chunk })}\n\n`);
+        await this.sleep(18);
+      }
       res.write('data: [DONE]\n\n');
       res.end();
       return;
@@ -48,5 +53,21 @@ export class ChatController {
   async listProviders() {
     const data = await this.chatService.listProviders();
     return { data };
+  }
+
+  /**
+   * 将完整文本切成小块，便于前端逐段渲染成“流式输出”体验。
+   */
+  private chunkText(text: string, chunkSize: number): string[] {
+    if (!text) return [''];
+    const chunks: string[] = [];
+    for (let i = 0; i < text.length; i += chunkSize) {
+      chunks.push(text.slice(i, i + chunkSize));
+    }
+    return chunks;
+  }
+
+  private sleep(ms: number) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 }

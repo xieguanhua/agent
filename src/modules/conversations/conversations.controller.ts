@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { randomUUID } from 'crypto';
+import { ConversationQueryDto } from './dto/conversation-query.dto';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { MessageQueryDto } from './dto/message-query.dto';
 import { ConversationsService } from './conversations.service';
@@ -16,6 +17,13 @@ export class ConversationsController {
     const id = randomUUID();
     const conversation = await this.conversationsService.createConversation(id, dto);
     return { data: conversation };
+  }
+
+  @Get()
+  @ApiOperation({ summary: '查询会话列表' })
+  async list(@Query() query: ConversationQueryDto) {
+    const conversations = await this.conversationsService.listConversations(query.limit || 50);
+    return { data: conversations };
   }
 
   @Get(':id/messages')
