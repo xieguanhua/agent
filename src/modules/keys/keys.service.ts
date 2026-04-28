@@ -49,6 +49,15 @@ export class KeysService {
   }
 
   /**
+   * 管理端删除为物理删除，避免误将“删除”实现为仅改状态导致语义混淆。
+   */
+  async deleteKey(id: string) {
+    return this.prisma.llmKey.delete({
+      where: { id },
+    });
+  }
+
+  /**
    * 加权轮询 + 健康分 + 会话粘性，返回当前请求最优 key。
    */
   async selectKey(provider: string, conversationId?: string) {

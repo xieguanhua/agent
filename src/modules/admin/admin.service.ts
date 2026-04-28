@@ -25,6 +25,10 @@ export class AdminService {
     return this.keysService.updateStatus(id, status);
   }
 
+  async deleteKey(id: string) {
+    return this.keysService.deleteKey(id);
+  }
+
   /**
    * 查询 key 列表供管理台展示，默认按创建时间倒序。
    */

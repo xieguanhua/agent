@@ -1,4 +1,4 @@
-import { Body, Controller, Headers, Post, Res } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Post, Query, Res } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { InfraService } from '../infra/infra.service';
@@ -34,5 +34,19 @@ export class ChatController {
     }
 
     res.json(result);
+  }
+
+  @Get('models')
+  @ApiOperation({ summary: '按 provider 查询模型列表' })
+  async listModels(@Query('provider') provider?: string) {
+    const data = await this.chatService.listModels(provider);
+    return { data };
+  }
+
+  @Get('providers')
+  @ApiOperation({ summary: '查询已存在的 provider 列表' })
+  async listProviders() {
+    const data = await this.chatService.listProviders();
+    return { data };
   }
 }

@@ -46,6 +46,11 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface ModelListResponse {
+  provider: string;
+  models: string[];
+}
+
 export const api = {
   listKeys: async () => {
     const result = await request<{ data: AdminKey[] }>('/v1/admin/keys');
@@ -70,6 +75,11 @@ export const api = {
       body: JSON.stringify({ status }),
     });
   },
+  deleteKey: async (id: string) => {
+    return request<{ data: AdminKey }>(`/v1/admin/keys/${id}`, {
+      method: 'DELETE',
+    });
+  },
   createConversation: async (payload?: { tenantId?: string; userId?: string }) => {
     return request<{ data: { id: string } }>('/v1/conversations', {
       method: 'POST',
@@ -90,6 +100,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+  listModels: async (provider?: string) => {
+    const query = provider ? `?provider=${encodeURIComponent(provider)}` : '';
+    const result = await request<{ data: ModelListResponse }>(`/v1/chat/models${query}`);
+    return result.data;
+  },
+  listProviders: async () => {
+    const result = await request<{ data: string[] }>('/v1/chat/providers');
+    return result.data;
   },
   getConversationMessages: async (conversationId: string, limit = 100) => {
     const result = await request<{ data: Array<{ id: string; role: string; content: string; createdAt: string }> }>(

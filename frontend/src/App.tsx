@@ -28,7 +28,16 @@ function App() {
         </button>
       </nav>
 
-      {error ? <div className="error-box">{error}</div> : null}
+      {error ? (
+        <div className="error-box">
+          <div>{error}</div>
+          <div className="inline-actions">
+            <button type="button" onClick={() => setError('')}>
+              关闭
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {tab === 'keys' ? <KeyManagementPage onError={setError} /> : null}
       {tab === 'chat' ? <ChatTestPage onError={setError} /> : null}

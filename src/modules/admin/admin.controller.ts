@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AdminService } from './admin.service';
 import { CreateKeyDto } from './dto/create-key.dto';
@@ -34,6 +34,13 @@ export class AdminController {
   @ApiOperation({ summary: '修改 key 状态' })
   async updateStatus(@Param('id') id: string, @Body() dto: UpdateKeyStatusDto) {
     const key = await this.adminService.updateKeyStatus(id, dto.status);
+    return { data: key };
+  }
+
+  @Delete('keys/:id')
+  @ApiOperation({ summary: '删除 API Key' })
+  async deleteKey(@Param('id') id: string) {
+    const key = await this.adminService.deleteKey(id);
     return { data: key };
   }
 
