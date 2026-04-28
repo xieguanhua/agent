@@ -2,6 +2,7 @@ import { HttpStatus, Injectable } from '@nestjs/common';
 import { MessageRole } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import axios, { AxiosError } from 'axios';
+import { Readable } from 'stream';
 import { PrismaService } from 'nestjs-prisma';
 import { GatewayException } from '../../common/errors/gateway.exception';
 import { ErrorCode } from '../../common/errors/error-codes';
@@ -55,6 +56,93 @@ export class ChatService {
         data: {
           stickyKeyId: selectedKey.id,
         },
+      });
+
+      const latencyMs = Date.now() - startedAt;
+      await this.prisma.usageLog.create({
+        data: {
+          requestId,
+          conversationId,
+          keyId: selectedKey.id,
+          provider,
+          model: dto.model,
+          promptTokens: this.roughTokenCount(JSON.stringify(mergedMessages)),
+          completionTokens: this.roughTokenCount(assistantContent),
+          totalTokens:
+            this.roughTokenCount(JSON.stringify(mergedMessages)) +
+            this.roughTokenCount(assistantContent),
+          latencyMs,
+          statusCode: 200,
+          degraded: false,
+        },
+      });
+
+      this.metricsService.incRequest(provider, 'success');
+      this.metricsService.observeLatency(provider, latencyMs);
+
+      return {
+        id: requestId,
+        object: 'chat.completion',
+        conversation_id: conversationId,
+        model: dto.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: assistantContent } }],
+      };
+    } catch (error) {
+      const normalized = this.normalizeUpstreamError(error);
+      await this.keysService.reportFailure({
+        keyId: selectedKey.id,
+        provider,
+        statusCode: normalized.statusCode,
+        message: normalized.message,
+        retryCount: 1,
+      });
+      this.metricsService.incError(normalized.code);
+      throw new GatewayException(
+        normalized.code,
+        normalized.message,
+        normalized.httpStatus,
+        requestId,
+      );
+    }
+  }
+
+  /**
+   * 真流式补全：直接消费上游增量并透传给前端，同时在结束后持久化会话消息。
+   */
+  async streamComplete(
+    dto: ChatCompletionsDto,
+    requestId: string,
+    onDelta: (delta: string) => void,
+  ) {
+    const startedAt = Date.now();
+    const conversationId = dto.conversation_id || this.infraService.newRequestId();
+    await this.conversationsService.createConversation(conversationId, {});
+
+    const mergedMessages = await this.buildContextMessages(conversationId, dto.messages);
+    const provider = this.resolveProvider(dto.model);
+    const selectedKey = await this.keysService.selectKey(provider, conversationId);
+    const apiKey = this.infraService.decryptSecret(selectedKey.apiKeyCipher);
+
+    try {
+      const assistantContent = await this.requestUpstreamStreamWithRetry({
+        provider,
+        model: dto.model,
+        apiKey,
+        messages: mergedMessages,
+        onDelta,
+      });
+
+      await this.persistConversationMessages(
+        conversationId,
+        dto.messages,
+        assistantContent,
+        dto.model,
+        provider,
+      );
+
+      await this.prisma.conversation.update({
+        where: { id: conversationId },
+        data: { stickyKeyId: selectedKey.id },
       });
 
       const latencyMs = Date.now() - startedAt;
@@ -230,6 +318,233 @@ export class ChatService {
     }
 
     throw lastError;
+  }
+
+  /**
+   * 真流式重试入口：上游流中断时按超时/5xx 策略重试，尽量保持会话可用性。
+   */
+  private async requestUpstreamStreamWithRetry(params: {
+    provider: string;
+    model: string;
+    apiKey: string;
+    messages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
+    onDelta: (delta: string) => void;
+  }): Promise<string> {
+    const retryCount = this.configService.get<number>('gateway.retryCount') || 2;
+    const retryBackoffMs = this.configService.get<number>('gateway.retryBackoffMs') || 500;
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt <= retryCount; attempt += 1) {
+      try {
+        if (params.provider === 'openai') {
+          return await this.callOpenAiStreamCompletion(params);
+        }
+        if (params.provider === 'gemini') {
+          return await this.callGeminiStreamCompletion(params);
+        }
+        if (params.provider === 'anthropic') {
+          return await this.callAnthropicStreamCompletion(params);
+        }
+        throw new GatewayException(
+          ErrorCode.INVALID_REQUEST,
+          `不支持的 provider: ${params.provider}`,
+          HttpStatus.BAD_REQUEST,
+        );
+      } catch (error) {
+        lastError = error;
+        const shouldRetry = this.shouldRetryUpstreamError(error);
+        if (!shouldRetry || attempt >= retryCount) {
+          break;
+        }
+        await this.sleep(retryBackoffMs * (attempt + 1));
+      }
+    }
+    throw lastError;
+  }
+
+  /**
+   * OpenAI 原生流式调用，解析 SSE 的 delta.content 并实时透传。
+   */
+  private async callOpenAiStreamCompletion(params: {
+    model: string;
+    apiKey: string;
+    messages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
+    onDelta: (delta: string) => void;
+  }): Promise<string> {
+    const timeout = this.configService.get<number>('gateway.requestTimeoutMs') || 30000;
+    const response = await axios.post(
+      'https://api.openai.com/v1/chat/completions',
+      {
+        model: params.model,
+        messages: params.messages.map((item) => ({
+          role: item.role === 'summary' ? 'system' : item.role,
+          content: item.content,
+        })),
+        stream: true,
+      },
+      {
+        timeout,
+        responseType: 'stream',
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+      },
+    );
+    const stream = response.data as Readable;
+    let content = '';
+    await this.consumeSseStream(stream, (payload) => {
+      if (payload === '[DONE]') return;
+      const parsed = JSON.parse(payload) as {
+        choices?: Array<{ delta?: { content?: string } }>;
+      };
+      const delta = parsed.choices?.[0]?.delta?.content || '';
+      if (!delta) return;
+      content += delta;
+      params.onDelta(delta);
+    });
+    if (!content.trim()) {
+      throw new GatewayException(
+        ErrorCode.INTERNAL_ERROR,
+        'OpenAI 返回空内容',
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    return content;
+  }
+
+  /**
+   * Gemini 原生流式调用，消费 streamGenerateContent SSE 并透传文本片段。
+   */
+  private async callGeminiStreamCompletion(params: {
+    model: string;
+    apiKey: string;
+    messages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
+    onDelta: (delta: string) => void;
+  }): Promise<string> {
+    const timeout = this.configService.get<number>('gateway.requestTimeoutMs') || 30000;
+    const contents = params.messages.map((message) => ({
+      role: message.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: message.content }],
+    }));
+    const response = await axios.post(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        params.model,
+      )}:streamGenerateContent`,
+      { contents },
+      {
+        timeout,
+        responseType: 'stream',
+        params: { key: params.apiKey, alt: 'sse' },
+        headers: { 'Content-Type': 'application/json' },
+      },
+    );
+    const stream = response.data as Readable;
+    let content = '';
+    await this.consumeSseStream(stream, (payload) => {
+      const parsed = JSON.parse(payload) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const delta = (parsed.candidates?.[0]?.content?.parts || [])
+        .map((item) => item.text || '')
+        .join('');
+      if (!delta) return;
+      content += delta;
+      params.onDelta(delta);
+    });
+    if (!content.trim()) {
+      throw new GatewayException(
+        ErrorCode.INTERNAL_ERROR,
+        'Gemini 返回空内容',
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    return content;
+  }
+
+  /**
+   * Anthropic 原生流式调用，读取 content_block_delta 并转发 text 增量。
+   */
+  private async callAnthropicStreamCompletion(params: {
+    model: string;
+    apiKey: string;
+    messages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
+    onDelta: (delta: string) => void;
+  }): Promise<string> {
+    const timeout = this.configService.get<number>('gateway.requestTimeoutMs') || 30000;
+    const systemPrompt = params.messages
+      .filter((item) => item.role === 'system' || item.role === 'summary')
+      .map((item) => item.content)
+      .join('\n');
+    const dialogueMessages = params.messages
+      .filter((item) => item.role !== 'system' && item.role !== 'summary')
+      .map((item) => ({
+        role: item.role as 'user' | 'assistant',
+        content: item.content,
+      }));
+    const response = await axios.post(
+      'https://api.anthropic.com/v1/messages',
+      {
+        model: params.model,
+        max_tokens: 1024,
+        system: systemPrompt || undefined,
+        messages: dialogueMessages,
+        stream: true,
+      },
+      {
+        timeout,
+        responseType: 'stream',
+        headers: {
+          'x-api-key': params.apiKey,
+          'anthropic-version': '2023-06-01',
+          'Content-Type': 'application/json',
+        },
+      },
+    );
+    const stream = response.data as Readable;
+    let content = '';
+    await this.consumeSseStream(stream, (payload) => {
+      const parsed = JSON.parse(payload) as {
+        type?: string;
+        delta?: { text?: string };
+      };
+      if (parsed.type !== 'content_block_delta') return;
+      const delta = parsed.delta?.text || '';
+      if (!delta) return;
+      content += delta;
+      params.onDelta(delta);
+    });
+    if (!content.trim()) {
+      throw new GatewayException(
+        ErrorCode.INTERNAL_ERROR,
+        'Anthropic 返回空内容',
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
+    return content;
+  }
+
+  /**
+   * 通用 SSE 解析器：按 event 边界拆包，逐条交给回调处理。
+   */
+  private async consumeSseStream(stream: Readable, onData: (payload: string) => void): Promise<void> {
+    let buffer = '';
+    for await (const chunk of stream) {
+      buffer += chunk.toString('utf-8');
+      const events = buffer.split('\n\n');
+      buffer = events.pop() || '';
+      for (const event of events) {
+        const lines = event
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean);
+        const dataLine = lines.find((line) => line.startsWith('data:'));
+        if (!dataLine) continue;
+        const payload = dataLine.replace(/^data:\s*/, '').trim();
+        if (!payload) continue;
+        onData(payload);
+      }
+    }
   }
 
   /**

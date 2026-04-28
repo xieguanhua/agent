@@ -50,6 +50,15 @@ export class ConversationsService {
   }
 
   /**
+   * 删除会话时级联删除全部消息，供前端会话列表执行清理操作。
+   */
+  async deleteConversation(id: string) {
+    return this.prisma.conversation.delete({
+      where: { id },
+    });
+  }
+
+  /**
    * 追加消息时使用事务，确保与其他写入动作一致提交。
    */
   async appendMessage(payload: {

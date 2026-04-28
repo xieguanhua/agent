@@ -21,23 +21,35 @@ export class ChatController {
     @Res() res: Response,
   ) {
     const requestId = requestIdHeader || this.infraService.newRequestId();
-    const result = await this.chatService.complete(dto, requestId);
 
     if (dto.stream) {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
-      const content = result.choices[0].message.content || '';
-      const chunks = this.chunkText(content, 16);
-      for (const chunk of chunks) {
-        res.write(`data: ${JSON.stringify({ id: result.id, delta: chunk })}\n\n`);
-        await this.sleep(18);
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      try {
+        const result = await this.chatService.streamComplete(dto, requestId, (delta) => {
+          res.write(`data: ${JSON.stringify({ id: requestId, delta })}\n\n`);
+        });
+        res.write(
+          `data: ${JSON.stringify({
+            id: result.id,
+            conversation_id: result.conversation_id,
+            done: true,
+          })}\n\n`,
+        );
+        res.write('data: [DONE]\n\n');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'stream failed';
+        res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
+      } finally {
+        res.end();
       }
-      res.write('data: [DONE]\n\n');
-      res.end();
       return;
     }
 
+    const result = await this.chatService.complete(dto, requestId);
     res.json(result);
   }
 
@@ -55,19 +67,4 @@ export class ChatController {
     return { data };
   }
 
-  /**
-   * 将完整文本切成小块，便于前端逐段渲染成“流式输出”体验。
-   */
-  private chunkText(text: string, chunkSize: number): string[] {
-    if (!text) return [''];
-    const chunks: string[] = [];
-    for (let i = 0; i < text.length; i += chunkSize) {
-      chunks.push(text.slice(i, i + chunkSize));
-    }
-    return chunks;
-  }
-
-  private sleep(ms: number) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
 }

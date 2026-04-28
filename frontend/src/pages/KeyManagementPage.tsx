@@ -108,7 +108,7 @@ export function KeyManagementPage({ onError }: Props) {
   };
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       {contextHolder}
       <Card title="新增 API Key">
         <Form

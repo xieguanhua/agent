@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
 import {
   Button,
@@ -6,6 +6,7 @@ import {
   Empty,
   Input,
   List,
+  Popconfirm,
   Select,
   Space,
   Spin,
@@ -26,6 +27,8 @@ interface ChatItem {
   role: 'user' | 'assistant';
   content: string;
 }
+
+const CHAT_TEST_SELECTED_MODEL_KEY = 'chat-test-selected-model';
 
 const MODEL_OPTIONS = [
   // OpenAI
@@ -120,8 +123,6 @@ const MODEL_OPTIONS = [
   'sonar-pro',
   'sonar',
 ] as const;
-const CUSTOM_OPTION = '__custom__';
-
 export function ChatTestPage({ onError, activeConversationId, onSelectConversation }: Props) {
   const [messageApi, contextHolder] = message.useMessage();
   const [conversationId, setConversationId] = useState(activeConversationId);
@@ -129,20 +130,18 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
   const [conversationLoading, setConversationLoading] = useState(false);
   const [provider, setProvider] = useState('');
   const [providerOptions, setProviderOptions] = useState<string[]>([]);
-  const [model, setModel] = useState('gemini-1.5-flash');
-  const [modelSelect, setModelSelect] = useState<string>('gemini-1.5-flash');
-  const [modelSearch, setModelSearch] = useState('');
+  const [model, setModel] = useState(() => {
+    if (typeof window === 'undefined') {
+      return 'gemini-1.5-flash';
+    }
+    return localStorage.getItem(CHAT_TEST_SELECTED_MODEL_KEY) || 'gemini-1.5-flash';
+  });
+  const [modelKeyword, setModelKeyword] = useState('');
   const [input, setInput] = useState('');
   const [history, setHistory] = useState<ChatItem[]>([]);
   const [sending, setSending] = useState(false);
   const [messageLoading, setMessageLoading] = useState(false);
   const inputRef = useRef<TextAreaRef | null>(null);
-
-  const filteredModels = useMemo(() => {
-    const keyword = modelSearch.trim().toLowerCase();
-    if (!keyword) return MODEL_OPTIONS;
-    return MODEL_OPTIONS.filter((item) => item.toLowerCase().includes(keyword));
-  }, [modelSearch]);
 
   const loadConversations = async () => {
     try {
@@ -179,6 +178,11 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
     };
     void loadProviders();
   }, [onError]);
+
+  useEffect(() => {
+    if (!model.trim()) return;
+    localStorage.setItem(CHAT_TEST_SELECTED_MODEL_KEY, model);
+  }, [model]);
 
   useEffect(() => {
     setConversationId(activeConversationId);
@@ -251,6 +255,12 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
           });
         },
       );
+      const latestMessages = await api.getConversationMessages(cid, 200);
+      setHistory(
+        latestMessages
+          .filter((item) => item.role === 'user' || item.role === 'assistant')
+          .map((item) => ({ role: item.role as 'user' | 'assistant', content: item.content })),
+      );
       messageApi.success('发送成功');
       await loadConversations();
     } catch (error) {
@@ -260,13 +270,6 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
     } finally {
       setSending(false);
       inputRef.current?.focus();
-    }
-  };
-
-  const onModelSelectChange = (value: string) => {
-    setModelSelect(value);
-    if (value !== CUSTOM_OPTION) {
-      setModel(value);
     }
   };
 
@@ -280,6 +283,26 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
   const selectConversation = (id: string) => {
     onSelectConversation(id);
     setConversationId(id);
+  };
+
+  const deleteConversation = async (id: string) => {
+    try {
+      await api.deleteConversation(id);
+      messageApi.success('会话已删除');
+      const next = conversations.filter((item) => item.id !== id);
+      setConversations(next);
+      if (activeConversationId === id) {
+        const fallbackId = next[0]?.id || '';
+        onSelectConversation(fallbackId);
+        setConversationId(fallbackId);
+        if (!fallbackId) {
+          setHistory([]);
+        }
+      }
+    } catch (error) {
+      const err = error as { code?: string; message?: string };
+      onError(`${err.code || 'DELETE_CONVERSATION_FAILED'}: ${err.message || '删除会话失败'}`);
+    }
   };
 
   const canSend = Boolean(input.trim() && provider.trim() && model.trim()) && !sending;
@@ -297,6 +320,7 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
           }
           className="chat-sider-card"
         >
+          <div className="conversation-list-wrap">
           <Spin spinning={conversationLoading}>
             <List
               dataSource={conversations}
@@ -305,15 +329,29 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
                 <List.Item
                   className={item.id === activeConversationId ? 'conversation-item active' : 'conversation-item'}
                   onClick={() => selectConversation(item.id)}
+                  actions={[
+                    <Popconfirm
+                      key="delete"
+                      title="确认删除该会话？"
+                      okText="删除"
+                      cancelText="取消"
+                      onConfirm={() => void deleteConversation(item.id)}
+                    >
+                      <Button danger size="small" onClick={(e) => e.stopPropagation()}>
+                        删除
+                      </Button>
+                    </Popconfirm>,
+                  ]}
                 >
                   <List.Item.Meta
-                    title={item.id.slice(0, 12)}
-                    description={item.summaryText || '暂无摘要'}
+                    title={<span className="conversation-title">{item.id.slice(0, 12)}</span>}
+                    description={<span className="conversation-desc">{item.summaryText || '暂无摘要'}</span>}
                   />
                 </List.Item>
               )}
             />
           </Spin>
+          </div>
         </Card>
 
         <Card
@@ -333,29 +371,26 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
             </Space>
             <Space wrap>
               <span>Model</span>
-              <Input
-                style={{ width: 260 }}
-                value={modelSearch}
-                onChange={(e) => setModelSearch(e.target.value)}
-                placeholder="搜索模型"
-              />
               <Select
-                style={{ width: 280 }}
-                value={modelSelect}
-                onChange={onModelSelectChange}
+                showSearch
+                style={{ width: 420 }}
+                value={model}
+                placeholder="选择或搜索模型"
+                onSearch={setModelKeyword}
+                onChange={setModel}
+                filterOption={false}
                 options={[
-                  ...filteredModels.map((item) => ({ label: item, value: item })),
-                  { label: '自定义输入...', value: CUSTOM_OPTION },
+                  ...MODEL_OPTIONS.filter((item) =>
+                    item.toLowerCase().includes(modelKeyword.trim().toLowerCase()),
+                  ).map((item) => ({ label: item, value: item })),
+                  ...(modelKeyword.trim() &&
+                  !MODEL_OPTIONS.some(
+                    (item) => item.toLowerCase() === modelKeyword.trim().toLowerCase(),
+                  )
+                    ? [{ label: `使用自定义模型：${modelKeyword.trim()}`, value: modelKeyword.trim() }]
+                    : []),
                 ]}
               />
-              {modelSelect === CUSTOM_OPTION ? (
-                <Input
-                  style={{ width: 260 }}
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder="输入任意 model"
-                />
-              ) : null}
             </Space>
           </div>
 
@@ -365,16 +400,20 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
               <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无消息，发送一条开始对话" />
             ) : null}
             {history.map((item, idx) => (
-              <div key={`${item.role}-${idx}`} className={`chat-bubble ${item.role}`}>
-                <Tag color={item.role === 'user' ? 'blue' : 'green'}>
-                  {item.role === 'user' ? '用户' : '助手'}
-                </Tag>
-                <div>{item.content || (sending && item.role === 'assistant' ? '...' : '')}</div>
+              <div key={`${item.role}-${idx}`} className={`chat-row ${item.role}`}>
+                <div className={`chat-bubble ${item.role}`}>
+                  <Tag color={item.role === 'user' ? 'blue' : 'green'}>
+                    {item.role === 'user' ? '用户' : '助手'}
+                  </Tag>
+                  <div className="chat-bubble-content">
+                    {item.content || (sending && item.role === 'assistant' ? '...' : '')}
+                  </div>
+                </div>
               </div>
             ))}
           </div>
 
-          <Space.Compact style={{ width: '100%', marginTop: 12 }}>
+          <Space.Compact className="chat-input-wrap" style={{ width: '100%', marginTop: 12 }}>
             <Input.TextArea
               ref={inputRef}
               rows={2}

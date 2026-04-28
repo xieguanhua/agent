@@ -172,6 +172,12 @@ export const api = {
     );
     return result.data;
   },
+  deleteConversation: async (conversationId: string) => {
+    const result = await request<{ data: { id: string } }>(`/v1/conversations/${conversationId}`, {
+      method: 'DELETE',
+    });
+    return result.data;
+  },
   getConversationMessages: async (conversationId: string, limit = 100) => {
     const result = await request<{ data: Array<{ id: string; role: string; content: string; createdAt: string }> }>(
       `/v1/conversations/${conversationId}/messages?limit=${limit}`,
