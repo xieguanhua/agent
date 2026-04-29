@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Headers, Post, Query, Res } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
+import { GatewayException } from '../../common/errors/gateway.exception';
 import { InfraService } from '../infra/infra.service';
 import { ChatCompletionsDto } from './dto/chat-completions.dto';
 import { ChatService } from './chat.service';
@@ -29,19 +30,18 @@ export class ChatController {
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
       try {
-        const result = await this.chatService.streamComplete(dto, requestId, (delta) => {
-          res.write(`data: ${JSON.stringify({ id: requestId, delta })}\n\n`);
+        await this.chatService.streamComplete(dto, requestId, (payload) => {
+          res.write(`data: ${payload}\n\n`);
         });
-        res.write(
-          `data: ${JSON.stringify({
-            id: result.id,
-            conversation_id: result.conversation_id,
-            done: true,
-          })}\n\n`,
-        );
-        res.write('data: [DONE]\n\n');
       } catch (error) {
-        const message = error instanceof Error ? error.message : 'stream failed';
+        // GatewayException 的 Error.message 固定为 "Gateway Exception"，需要从响应体提取真实业务错误。
+        let message = 'stream failed';
+        if (error instanceof GatewayException) {
+          const response = error.getResponse() as { error?: { message?: string } };
+          message = response?.error?.message || message;
+        } else if (error instanceof Error) {
+          message = error.message || message;
+        }
         res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
       } finally {
         res.end();

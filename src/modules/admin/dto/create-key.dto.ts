@@ -2,6 +2,11 @@ import { ApiProperty } from '@nestjs/swagger';
 import { IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 
 export class CreateKeyDto {
+  @ApiProperty({ example: '生产环境-gemini主Key' })
+  @IsString()
+  @MaxLength(64)
+  name!: string;
+
   @ApiProperty({ example: 'openai' })
   @IsString()
   provider!: string;

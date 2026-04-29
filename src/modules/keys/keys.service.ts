@@ -18,6 +18,7 @@ export class KeysService {
    * 新增 key 时仅保存密文和脱敏值，避免明文泄露风险。
    */
   async createKey(payload: {
+    name: string;
     provider: string;
     apiKey: string;
     weight?: number;
@@ -25,12 +26,40 @@ export class KeysService {
     tpmLimit?: number;
     dailyLimit?: number;
   }) {
-    const cipher = this.infraService.encryptSecret(payload.apiKey);
+    const normalizedName = payload.name.trim();
+    const normalizedProvider = payload.provider.trim();
+    const normalizedApiKey = payload.apiKey.trim();
+    if (!normalizedName) {
+      throw new GatewayException(
+        ErrorCode.INVALID_REQUEST,
+        'name 不能为空',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const existingKeys = await this.prisma.llmKey.findMany({
+      where: { provider: normalizedProvider },
+      select: { id: true, apiKeyCipher: true },
+    });
+
+    // 由于密文使用随机 IV，无法直接按密文判重，这里在内存中解密后做等值比较。
+    const duplicated = existingKeys.some(
+      (item) => this.infraService.decryptSecret(item.apiKeyCipher) === normalizedApiKey,
+    );
+    if (duplicated) {
+      throw new GatewayException(
+        ErrorCode.INVALID_REQUEST,
+        `provider=${normalizedProvider} 的 API Key 已存在，禁止重复提交`,
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    const cipher = this.infraService.encryptSecret(normalizedApiKey);
     return this.prisma.llmKey.create({
       data: {
-        provider: payload.provider,
+        name: normalizedName,
+        provider: normalizedProvider,
         apiKeyCipher: cipher,
-        apiKeyMask: this.infraService.maskSecret(payload.apiKey),
+        apiKeyMask: this.infraService.maskSecret(normalizedApiKey),
         weight: payload.weight || 1,
         rpmLimit: payload.rpmLimit,
         tpmLimit: payload.tpmLimit,
@@ -44,6 +73,7 @@ export class KeysService {
       where: { id },
       data: {
         status,
+        cooldownUntil: status === KeyStatus.active ? null : undefined,
       },
     });
   }
@@ -60,17 +90,26 @@ export class KeysService {
   /**
    * 加权轮询 + 健康分 + 会话粘性，返回当前请求最优 key。
    */
-  async selectKey(provider: string, conversationId?: string) {
+  async selectKey(provider: string, conversationId?: string, excludedKeyIds: string[] = []) {
     const now = new Date();
     const availableKeys = await this.prisma.llmKey.findMany({
       where: {
         provider,
-        status: KeyStatus.active,
-        OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: now } }],
+        AND: [
+          {
+            OR: [
+              { status: KeyStatus.active },
+              { status: KeyStatus.cooldown, cooldownUntil: { lte: now } },
+            ],
+          },
+          { OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: now } }] },
+          ...(excludedKeyIds.length
+            ? [{ id: { notIn: excludedKeyIds } }]
+            : []),
+        ],
       },
       orderBy: [{ healthScore: 'desc' }, { lastUsedAt: 'asc' }, { weight: 'desc' }],
     });
-
     this.metricsService.setAvailableKeys(provider, availableKeys.length);
 
     if (!availableKeys.length) {
@@ -95,6 +134,17 @@ export class KeysService {
       Array(Math.max(1, key.weight)).fill(key),
     );
     const picked = weightedPool[Math.floor(Math.random() * weightedPool.length)];
+    // 冷却结束后自动恢复为 active，避免 key 永久停留在 cooldown 状态。
+    if (picked.status === KeyStatus.cooldown) {
+      await this.prisma.llmKey.update({
+        where: { id: picked.id },
+        data: {
+          status: KeyStatus.active,
+          cooldownUntil: null,
+        },
+      });
+      return { ...picked, status: KeyStatus.active, cooldownUntil: null };
+    }
     return picked;
   }
 
@@ -105,6 +155,7 @@ export class KeysService {
     keyId: string;
     provider: string;
     statusCode: number;
+    errorCode?: ErrorCode;
     message: string;
     retryCount: number;
   }) {
@@ -117,20 +168,31 @@ export class KeysService {
     let eventType: HealthEventType = 'upstream_error';
     let backoffSeconds: number | null = null;
 
-    if (params.statusCode === 401 || params.statusCode === 403) {
+    if (
+      params.errorCode === ErrorCode.UNAUTHORIZED_KEY ||
+      params.errorCode === ErrorCode.INVALID_REQUEST ||
+      params.statusCode === 401 ||
+      params.statusCode === 403
+    ) {
       nextStatus = KeyStatus.disabled;
-      eventType = 'unauthorized';
+      eventType =
+        params.errorCode === ErrorCode.UNAUTHORIZED_KEY ? 'unauthorized' : 'upstream_error';
     } else if (params.statusCode === 429) {
       nextStatus = KeyStatus.cooldown;
       eventType = 'rate_limited';
       backoffSeconds = Math.min(300, 2 ** Math.max(1, params.retryCount) * 10);
       cooldownUntil = new Date(now.getTime() + backoffSeconds * 1000);
     } else if (params.statusCode >= 500) {
+      nextStatus = KeyStatus.cooldown;
       eventType = 'upstream_error';
-      backoffSeconds = 5;
+      // 5xx 代表上游服务不稳定，进入 5 分钟冷却窗口，避免同一 key 持续雪崩重试。
+      backoffSeconds = 300;
       cooldownUntil = new Date(now.getTime() + backoffSeconds * 1000);
+    } else if (params.statusCode >= 400 && params.statusCode < 500) {
+      // 兜底策略：除 429 外的 4xx 视为不可恢复错误，直接禁用，避免该 key 被反复选中。
+      nextStatus = KeyStatus.disabled;
+      eventType = 'upstream_error';
     }
-
     await this.prisma.$transaction([
       this.prisma.llmKey.update({
         where: { id: params.keyId },

@@ -14,6 +14,8 @@ import {
   Typography,
   message,
 } from 'antd';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { api } from '../api/client';
 import type { ConversationSummary } from '../api/client';
 
@@ -142,6 +144,66 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
   const [sending, setSending] = useState(false);
   const [messageLoading, setMessageLoading] = useState(false);
   const inputRef = useRef<TextAreaRef | null>(null);
+  const streamCharQueueRef = useRef<string[]>([]);
+  const streamFlushTimerRef = useRef<number | null>(null);
+  const streamClosedRef = useRef(false);
+  const streamedAssistantContentRef = useRef('');
+
+  const stopStreamFlush = () => {
+    if (streamFlushTimerRef.current !== null) {
+      window.clearInterval(streamFlushTimerRef.current);
+      streamFlushTimerRef.current = null;
+    }
+  };
+
+  const startStreamFlush = () => {
+    stopStreamFlush();
+    streamFlushTimerRef.current = window.setInterval(() => {
+      if (streamCharQueueRef.current.length === 0) {
+        if (streamClosedRef.current) {
+          stopStreamFlush();
+        }
+        return;
+      }
+      // 每帧取少量字符，形成稳定的“打字机”效果，避免整段突变。
+      const chunk = streamCharQueueRef.current.splice(0, 2).join('');
+      if (!chunk) return;
+      setHistory((prev) => {
+        const next = [...prev];
+        for (let i = next.length - 1; i >= 0; i -= 1) {
+          if (next[i].role === 'assistant') {
+            next[i] = { ...next[i], content: `${next[i].content}${chunk}` };
+            break;
+          }
+        }
+        return next;
+      });
+    }, 16);
+  };
+
+  const flushQueuedStreamCharsImmediately = () => {
+    if (streamCharQueueRef.current.length === 0) return;
+    const remaining = streamCharQueueRef.current.join('');
+    streamCharQueueRef.current = [];
+    if (!remaining) return;
+    streamedAssistantContentRef.current += remaining;
+    setHistory((prev) => {
+      const next = [...prev];
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (next[i].role === 'assistant') {
+          next[i] = { ...next[i], content: `${next[i].content}${remaining}` };
+          break;
+        }
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      stopStreamFlush();
+    };
+  }, []);
 
   const loadConversations = async () => {
     try {
@@ -229,45 +291,64 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
       const cid = await ensureConversation();
       const userText = input;
       setInput('');
+      streamedAssistantContentRef.current = '';
       setHistory((prev) => [
         ...prev,
         { role: 'user', content: userText },
         { role: 'assistant', content: '' },
       ]);
+      streamCharQueueRef.current = [];
+      streamClosedRef.current = false;
+      startStreamFlush();
 
       await api.sendChatStream(
         {
           conversation_id: cid,
+          provider,
           model,
           stream: true,
           messages: [{ role: 'user', content: userText }],
         },
         (delta) => {
-          setHistory((prev) => {
-            const next = [...prev];
-            for (let i = next.length - 1; i >= 0; i -= 1) {
-              if (next[i].role === 'assistant') {
-                next[i] = { ...next[i], content: `${next[i].content}${delta}` };
-                break;
-              }
-            }
-            return next;
-          });
+          streamedAssistantContentRef.current += delta;
+          streamCharQueueRef.current.push(...Array.from(delta));
         },
       );
+      streamClosedRef.current = true;
+      flushQueuedStreamCharsImmediately();
       const latestMessages = await api.getConversationMessages(cid, 200);
-      setHistory(
-        latestMessages
-          .filter((item) => item.role === 'user' || item.role === 'assistant')
-          .map((item) => ({ role: item.role as 'user' | 'assistant', content: item.content })),
-      );
-      messageApi.success('发送成功');
+      const normalizedMessages = latestMessages
+        .filter((item) => item.role === 'user' || item.role === 'assistant')
+        .map((item) => ({ role: item.role as 'user' | 'assistant', content: item.content }));
+      const latestAssistant = [...normalizedMessages].reverse().find((item) => item.role === 'assistant');
+      const streamedAssistant = streamedAssistantContentRef.current;
+      if (!latestAssistant || (streamedAssistant && latestAssistant.content.length < streamedAssistant.length)) {
+      } else {
+        setHistory(normalizedMessages);
+      }
       await loadConversations();
     } catch (error) {
+      streamClosedRef.current = true;
+      flushQueuedStreamCharsImmediately();
+      stopStreamFlush();
+      streamCharQueueRef.current = [];
       const err = error as { code?: string; message?: string };
-      onError(`${err.code || 'CHAT_FAILED'}: ${err.message || '对话调用失败'}`);
-      messageApi.error('发送失败，请检查 Key、Provider 与 Model 是否匹配。');
+      const errorText = err.message || '对话调用失败';
+      setHistory((prev) => {
+        const next = [...prev];
+        for (let i = next.length - 1; i >= 0; i -= 1) {
+          if (next[i].role === 'assistant') {
+            next[i] = { ...next[i], content: `错误：${errorText}` };
+            return next;
+          }
+        }
+        return [...next, { role: 'assistant', content: `错误：${errorText}` }];
+      });
+      messageApi.error(`发送失败：${errorText}`);
     } finally {
+      streamClosedRef.current = true;
+      flushQueuedStreamCharsImmediately();
+      stopStreamFlush();
       setSending(false);
       inputRef.current?.focus();
     }
@@ -310,6 +391,7 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
   return (
     <>
       {contextHolder}
+      <div className="chat-container">
       <div className="chat-layout">
         <Card
           title="会话列表"
@@ -406,7 +488,13 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
                     {item.role === 'user' ? '用户' : '助手'}
                   </Tag>
                   <div className="chat-bubble-content">
-                    {item.content || (sending && item.role === 'assistant' ? '...' : '')}
+                    {item.role === 'assistant' ? (
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {item.content || (sending ? '...' : '')}
+                      </ReactMarkdown>
+                    ) : (
+                      item.content || ''
+                    )}
                   </div>
                 </div>
               </div>
@@ -432,6 +520,7 @@ export function ChatTestPage({ onError, activeConversationId, onSelectConversati
             </Button>
           </Space.Compact>
         </Card>
+      </div>
       </div>
     </>
   );

@@ -11,6 +11,7 @@ export class AdminService {
   ) {}
 
   async createKey(payload: {
+    name: string;
     provider: string;
     apiKey: string;
     weight?: number;

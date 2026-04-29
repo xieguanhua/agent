@@ -99,7 +99,8 @@ export function ConversationHistoryPage({
   return (
     <>
       {contextHolder}
-      <div className="chat-layout">
+  <div className="chat-container">
+  <div className="chat-layout">
         <Card title="会话列表" className="chat-sider-card">
           <Space orientation="vertical" style={{ width: '100%' }}>
             <Input.Search
@@ -172,6 +173,7 @@ export function ConversationHistoryPage({
           </Spin>
         </Card>
       </div>
+  </div>
     </>
   );
 }

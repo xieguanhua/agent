@@ -4,6 +4,7 @@
 
 Table llm_keys {
   id String [pk]
+  name String
   provider String [not null]
   apiKeyCipher String [not null]
   apiKeyMask String [not null]

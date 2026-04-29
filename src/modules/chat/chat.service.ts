@@ -1,5 +1,5 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
-import { MessageRole } from '@prisma/client';
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { KeyStatus, LlmKey, MessageRole } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import axios, { AxiosError } from 'axios';
 import { Readable } from 'stream';
@@ -14,6 +14,8 @@ import { ChatCompletionsDto } from './dto/chat-completions.dto';
 
 @Injectable()
 export class ChatService {
+  private readonly logger = new Logger(ChatService.name);
+
   constructor(
     private readonly conversationsService: ConversationsService,
     private readonly keysService: KeysService,
@@ -32,78 +34,64 @@ export class ChatService {
     await this.conversationsService.createConversation(conversationId, {});
 
     const mergedMessages = await this.buildContextMessages(conversationId, dto.messages);
-    const provider = this.resolveProvider(dto.model);
-    const selectedKey = await this.keysService.selectKey(provider, conversationId);
-    const apiKey = this.infraService.decryptSecret(selectedKey.apiKeyCipher);
-
-    try {
-      const assistantContent = await this.requestUpstreamWithRetry({
-        provider,
-        model: dto.model,
-        apiKey,
-        messages: mergedMessages,
-      });
-      await this.persistConversationMessages(
-        conversationId,
-        dto.messages,
-        assistantContent,
-        dto.model,
-        provider,
-      );
-
-      await this.prisma.conversation.update({
-        where: { id: conversationId },
-        data: {
-          stickyKeyId: selectedKey.id,
-        },
-      });
-
-      const latencyMs = Date.now() - startedAt;
-      await this.prisma.usageLog.create({
-        data: {
-          requestId,
-          conversationId,
-          keyId: selectedKey.id,
+    const provider = this.resolveProvider(dto.model, dto.provider);
+    const { assistantContent, selectedKey } = await this.executeWithKeyFailover({
+      provider,
+      model: dto.model,
+      conversationId,
+      requestId,
+      invokeUpstream: (apiKey) =>
+        this.requestUpstreamWithRetry({
           provider,
           model: dto.model,
-          promptTokens: this.roughTokenCount(JSON.stringify(mergedMessages)),
-          completionTokens: this.roughTokenCount(assistantContent),
-          totalTokens:
-            this.roughTokenCount(JSON.stringify(mergedMessages)) +
-            this.roughTokenCount(assistantContent),
-          latencyMs,
-          statusCode: 200,
-          degraded: false,
-        },
-      });
+          apiKey,
+          messages: mergedMessages,
+        }),
+    });
+    await this.persistConversationMessages(
+      conversationId,
+      dto.messages,
+      assistantContent,
+      dto.model,
+      provider,
+    );
 
-      this.metricsService.incRequest(provider, 'success');
-      this.metricsService.observeLatency(provider, latencyMs);
+    await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: {
+        stickyKeyId: selectedKey.id,
+      },
+    });
 
-      return {
-        id: requestId,
-        object: 'chat.completion',
-        conversation_id: conversationId,
-        model: dto.model,
-        choices: [{ index: 0, message: { role: 'assistant', content: assistantContent } }],
-      };
-    } catch (error) {
-      const normalized = this.normalizeUpstreamError(error);
-      await this.keysService.reportFailure({
+    const latencyMs = Date.now() - startedAt;
+    await this.prisma.usageLog.create({
+      data: {
+        requestId,
+        conversationId,
         keyId: selectedKey.id,
         provider,
-        statusCode: normalized.statusCode,
-        message: normalized.message,
-        retryCount: 1,
-      });
-      this.metricsService.incError(normalized.code);
-      throw new GatewayException(
-        normalized.code,
-        normalized.message,
-        normalized.httpStatus,
-        requestId,
-      );
-    }
+        model: dto.model,
+        promptTokens: this.roughTokenCount(JSON.stringify(mergedMessages)),
+        completionTokens: this.roughTokenCount(assistantContent),
+        totalTokens:
+          this.roughTokenCount(JSON.stringify(mergedMessages)) +
+          this.roughTokenCount(assistantContent),
+        latencyMs,
+        statusCode: 200,
+        degraded: false,
+      },
+    });
+
+    this.metricsService.incRequest(provider, 'success');
+    this.metricsService.observeLatency(provider, latencyMs);
+
+    return {
+      id: requestId,
+      object: 'chat.completion',
+      conversation_id: conversationId,
+      model: dto.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: assistantContent } }],
+    };
   }
 
   /**
@@ -112,84 +100,186 @@ export class ChatService {
   async streamComplete(
     dto: ChatCompletionsDto,
     requestId: string,
-    onDelta: (delta: string) => void,
+    onSsePayload: (payload: string) => void,
   ) {
     const startedAt = Date.now();
     const conversationId = dto.conversation_id || this.infraService.newRequestId();
     await this.conversationsService.createConversation(conversationId, {});
 
     const mergedMessages = await this.buildContextMessages(conversationId, dto.messages);
-    const provider = this.resolveProvider(dto.model);
-    const selectedKey = await this.keysService.selectKey(provider, conversationId);
-    const apiKey = this.infraService.decryptSecret(selectedKey.apiKeyCipher);
-
-    try {
-      const assistantContent = await this.requestUpstreamStreamWithRetry({
+    const provider = this.resolveProvider(dto.model, dto.provider);
+    const { assistantContent, selectedKey } = await this.executeWithKeyFailover({
+      provider,
+      model: dto.model,
+      conversationId,
+      requestId,
+      invokeUpstream: (apiKey) =>
+        this.requestUpstreamStreamWithRetry({
+          provider,
+          model: dto.model,
+          apiKey,
+          messages: mergedMessages,
+          onSsePayload,
+        }),
+    });
+    const latencyMs = Date.now() - startedAt;
+    // 流结束后将持久化与计费写入放到异步任务，避免阻塞当前 SSE 请求收尾。
+    setImmediate(() => {
+      void this.finalizeStreamCompletion({
+        requestId,
+        conversationId,
         provider,
         model: dto.model,
-        apiKey,
-        messages: mergedMessages,
-        onDelta,
-      });
-
-      await this.persistConversationMessages(
-        conversationId,
-        dto.messages,
+        mergedMessages,
+        incomingMessages: dto.messages,
         assistantContent,
-        dto.model,
-        provider,
+        keyId: selectedKey.id,
+        latencyMs,
+      });
+    });
+
+    return {
+      id: requestId,
+      object: 'chat.completion',
+      conversation_id: conversationId,
+      model: dto.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: assistantContent } }],
+    };
+  }
+
+  /**
+   * 单次请求内执行 key 级故障转移：失败 key 先冷却/禁用，再切换下一把可用 key。
+   */
+  private async executeWithKeyFailover(params: {
+    provider: string;
+    model: string;
+    conversationId: string;
+    requestId: string;
+    invokeUpstream: (apiKey: string) => Promise<string>;
+  }): Promise<{ assistantContent: string; selectedKey: LlmKey }> {
+    const attemptedKeyIds: string[] = [];
+    let failoverCount = 0;
+    let lastRetryableError:
+      | { code: ErrorCode; message: string; httpStatus: HttpStatus; statusCode: number }
+      | null = null;
+
+    while (true) {
+      let selectedKey: LlmKey;
+      try {
+        selectedKey = await this.keysService.selectKey(
+          params.provider,
+          failoverCount === 0 ? params.conversationId : undefined,
+          attemptedKeyIds,
+        );
+      } catch (error) {
+        if (
+          error instanceof GatewayException &&
+          (error.getResponse() as { error?: { code?: ErrorCode } })?.error?.code ===
+            ErrorCode.KEY_UNAVAILABLE &&
+          lastRetryableError
+        ) {
+          this.metricsService.incError(lastRetryableError.code);
+          throw new GatewayException(
+            lastRetryableError.code,
+            lastRetryableError.message,
+            lastRetryableError.httpStatus,
+            params.requestId,
+          );
+        }
+        throw error;
+      }
+
+      attemptedKeyIds.push(selectedKey.id);
+      const apiKey = this.infraService.decryptSecret(selectedKey.apiKeyCipher);
+      try {
+        const assistantContent = await params.invokeUpstream(apiKey);
+        return { assistantContent, selectedKey };
+      } catch (error) {
+        const normalized = this.normalizeUpstreamError(error);
+        this.logger.warn(
+          `chat_failover_attempt_failed provider=${params.provider} model=${params.model} keyId=${selectedKey.id} status=${normalized.statusCode} code=${normalized.code} attempt=${failoverCount + 1}`,
+        );
+        await this.keysService.reportFailure({
+          keyId: selectedKey.id,
+          provider: params.provider,
+          statusCode: normalized.statusCode,
+          errorCode: normalized.code,
+          message: normalized.message,
+          retryCount: failoverCount + 1,
+        });
+        if (normalized.code === ErrorCode.INVALID_REQUEST) {
+          await this.keysService.updateStatus(selectedKey.id, KeyStatus.disabled);
+        }
+        const shouldFailover = this.shouldFailoverToNextKey(normalized.code);
+        if (!shouldFailover) {
+          this.metricsService.incError(normalized.code);
+          throw new GatewayException(
+            normalized.code,
+            normalized.message,
+            normalized.httpStatus,
+            params.requestId,
+          );
+        }
+        lastRetryableError = normalized;
+        failoverCount += 1;
+      }
+    }
+  }
+
+  /**
+   * 流式主链路结束后异步落库与统计，确保前端响应不被数据库写入阻塞。
+   */
+  private async finalizeStreamCompletion(params: {
+    requestId: string;
+    conversationId: string;
+    provider: string;
+    model: string;
+    mergedMessages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
+    incomingMessages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
+    assistantContent: string;
+    keyId: string;
+    latencyMs: number;
+  }) {
+    try {
+      await this.persistConversationMessages(
+        params.conversationId,
+        params.incomingMessages,
+        params.assistantContent,
+        params.model,
+        params.provider,
       );
 
       await this.prisma.conversation.update({
-        where: { id: conversationId },
-        data: { stickyKeyId: selectedKey.id },
+        where: { id: params.conversationId },
+        data: { stickyKeyId: params.keyId },
       });
 
-      const latencyMs = Date.now() - startedAt;
       await this.prisma.usageLog.create({
         data: {
-          requestId,
-          conversationId,
-          keyId: selectedKey.id,
-          provider,
-          model: dto.model,
-          promptTokens: this.roughTokenCount(JSON.stringify(mergedMessages)),
-          completionTokens: this.roughTokenCount(assistantContent),
+          requestId: params.requestId,
+          conversationId: params.conversationId,
+          keyId: params.keyId,
+          provider: params.provider,
+          model: params.model,
+          promptTokens: this.roughTokenCount(JSON.stringify(params.mergedMessages)),
+          completionTokens: this.roughTokenCount(params.assistantContent),
           totalTokens:
-            this.roughTokenCount(JSON.stringify(mergedMessages)) +
-            this.roughTokenCount(assistantContent),
-          latencyMs,
+            this.roughTokenCount(JSON.stringify(params.mergedMessages)) +
+            this.roughTokenCount(params.assistantContent),
+          latencyMs: params.latencyMs,
           statusCode: 200,
           degraded: false,
         },
       });
 
-      this.metricsService.incRequest(provider, 'success');
-      this.metricsService.observeLatency(provider, latencyMs);
-
-      return {
-        id: requestId,
-        object: 'chat.completion',
-        conversation_id: conversationId,
-        model: dto.model,
-        choices: [{ index: 0, message: { role: 'assistant', content: assistantContent } }],
-      };
+      this.metricsService.incRequest(params.provider, 'success');
+      this.metricsService.observeLatency(params.provider, params.latencyMs);
     } catch (error) {
-      const normalized = this.normalizeUpstreamError(error);
-      await this.keysService.reportFailure({
-        keyId: selectedKey.id,
-        provider,
-        statusCode: normalized.statusCode,
-        message: normalized.message,
-        retryCount: 1,
-      });
-      this.metricsService.incError(normalized.code);
-      throw new GatewayException(
-        normalized.code,
-        normalized.message,
-        normalized.httpStatus,
-        requestId,
+      const message = error instanceof Error ? error.message : 'unknown error';
+      this.logger.error(
+        `chat_stream_finalize_failed conversationId=${params.conversationId} provider=${params.provider} model=${params.model} message=${message}`,
       );
+      this.metricsService.incError(ErrorCode.INTERNAL_ERROR);
     }
   }
 
@@ -271,7 +361,21 @@ export class ChatService {
     return Math.ceil(content.length / 4);
   }
 
-  private resolveProvider(model: string): string {
+  /**
+   * provider 优先使用前端显式传入值，避免仅靠 model 猜测导致路由到错误厂商。
+   */
+  private resolveProvider(model: string, requestedProvider?: string): string {
+    const normalizedProvider = (requestedProvider || '').trim().toLowerCase();
+    if (normalizedProvider) {
+      if (['openai', 'anthropic', 'gemini'].includes(normalizedProvider)) {
+        return normalizedProvider;
+      }
+      throw new GatewayException(
+        ErrorCode.INVALID_REQUEST,
+        `不支持的 provider: ${requestedProvider}`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
     if (model.includes('gpt')) return 'openai';
     if (model.includes('claude')) return 'anthropic';
     if (model.includes('gemini')) return 'gemini';
@@ -328,7 +432,7 @@ export class ChatService {
     model: string;
     apiKey: string;
     messages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
-    onDelta: (delta: string) => void;
+    onSsePayload: (payload: string) => void;
   }): Promise<string> {
     const retryCount = this.configService.get<number>('gateway.retryCount') || 2;
     const retryBackoffMs = this.configService.get<number>('gateway.retryBackoffMs') || 500;
@@ -369,7 +473,7 @@ export class ChatService {
     model: string;
     apiKey: string;
     messages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
-    onDelta: (delta: string) => void;
+    onSsePayload: (payload: string) => void;
   }): Promise<string> {
     const timeout = this.configService.get<number>('gateway.requestTimeoutMs') || 30000;
     const response = await axios.post(
@@ -401,8 +505,7 @@ export class ChatService {
       const delta = parsed.choices?.[0]?.delta?.content || '';
       if (!delta) return;
       content += delta;
-      params.onDelta(delta);
-    });
+    }, params.onSsePayload);
     if (!content.trim()) {
       throw new GatewayException(
         ErrorCode.INTERNAL_ERROR,
@@ -420,7 +523,7 @@ export class ChatService {
     model: string;
     apiKey: string;
     messages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
-    onDelta: (delta: string) => void;
+    onSsePayload: (payload: string) => void;
   }): Promise<string> {
     const timeout = this.configService.get<number>('gateway.requestTimeoutMs') || 30000;
     const contents = params.messages.map((message) => ({
@@ -441,25 +544,72 @@ export class ChatService {
     );
     const stream = response.data as Readable;
     let content = '';
+    let lastPayload = '';
     await this.consumeSseStream(stream, (payload) => {
-      const parsed = JSON.parse(payload) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const delta = (parsed.candidates?.[0]?.content?.parts || [])
-        .map((item) => item.text || '')
-        .join('');
+      lastPayload = payload;
+      const delta = this.extractGeminiStreamText(payload);
       if (!delta) return;
       content += delta;
-      params.onDelta(delta);
-    });
+    }, params.onSsePayload);
     if (!content.trim()) {
+      const upstreamHint = this.extractGeminiStreamHint(lastPayload);
       throw new GatewayException(
         ErrorCode.INTERNAL_ERROR,
-        'Gemini 返回空内容',
+        upstreamHint ? `Gemini 返回空内容（${upstreamHint}）` : 'Gemini 返回空内容',
         HttpStatus.BAD_GATEWAY,
       );
     }
     return content;
+  }
+
+  /**
+   * 兼容 Gemini SSE 的多种返回形态：对象、数组以及嵌套 response/candidates 结构。
+   */
+  private extractGeminiStreamText(payload: string): string {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return '';
+    }
+    const nodes = Array.isArray(parsed) ? parsed : [parsed];
+    const texts: string[] = [];
+
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object') continue;
+      const obj = node as {
+        response?: { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const candidates = obj.candidates || obj.response?.candidates || [];
+      for (const candidate of candidates) {
+        const parts = candidate.content?.parts || [];
+        for (const part of parts) {
+          if (part.text) texts.push(part.text);
+        }
+      }
+    }
+    return texts.join('');
+  }
+
+  /**
+   * 提取 Gemini 流空内容时的提示信息，帮助区分安全拦截、配额限制等场景。
+   */
+  private extractGeminiStreamHint(payload: string): string {
+    if (!payload) return '';
+    try {
+      const parsed = JSON.parse(payload) as {
+        promptFeedback?: { blockReason?: string };
+        error?: { message?: string };
+      };
+      return (
+        parsed.promptFeedback?.blockReason ||
+        parsed.error?.message ||
+        ''
+      );
+    } catch {
+      return '';
+    }
   }
 
   /**
@@ -469,7 +619,7 @@ export class ChatService {
     model: string;
     apiKey: string;
     messages: Array<{ role: 'user' | 'assistant' | 'system' | 'summary'; content: string }>;
-    onDelta: (delta: string) => void;
+    onSsePayload: (payload: string) => void;
   }): Promise<string> {
     const timeout = this.configService.get<number>('gateway.requestTimeoutMs') || 30000;
     const systemPrompt = params.messages
@@ -512,8 +662,7 @@ export class ChatService {
       const delta = parsed.delta?.text || '';
       if (!delta) return;
       content += delta;
-      params.onDelta(delta);
-    });
+    }, params.onSsePayload);
     if (!content.trim()) {
       throw new GatewayException(
         ErrorCode.INTERNAL_ERROR,
@@ -527,23 +676,36 @@ export class ChatService {
   /**
    * 通用 SSE 解析器：按 event 边界拆包，逐条交给回调处理。
    */
-  private async consumeSseStream(stream: Readable, onData: (payload: string) => void): Promise<void> {
+  private async consumeSseStream(
+    stream: Readable,
+    onData: (payload: string) => void,
+    onSsePayload?: (payload: string) => void,
+  ): Promise<void> {
     let buffer = '';
+    const emitEventPayload = (event: string) => {
+      const lines = event
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const dataLines = lines.filter((line) => line.startsWith('data:'));
+      if (!dataLines.length) return;
+      const payload = dataLines.map((line) => line.replace(/^data:\s*/, '').trim()).join('\n');
+      if (!payload) return;
+      onSsePayload?.(payload);
+      onData(payload);
+    };
+
     for await (const chunk of stream) {
       buffer += chunk.toString('utf-8');
-      const events = buffer.split('\n\n');
+      // 兼容 \n\n 与 \r\n\r\n 两种 SSE 事件分隔符，避免合法流被整段卡在 buffer 中。
+      const events = buffer.split(/\r?\n\r?\n/);
       buffer = events.pop() || '';
       for (const event of events) {
-        const lines = event
-          .split('\n')
-          .map((line) => line.trim())
-          .filter(Boolean);
-        const dataLine = lines.find((line) => line.startsWith('data:'));
-        if (!dataLine) continue;
-        const payload = dataLine.replace(/^data:\s*/, '').trim();
-        if (!payload) continue;
-        onData(payload);
+        emitEventPayload(event);
       }
+    }
+    if (buffer.trim()) {
+      emitEventPayload(buffer);
     }
   }
 
@@ -695,6 +857,19 @@ export class ChatService {
   }
 
   /**
+   * 对 key 相关错误执行切 key，包含参数无效场景以支持“当前 key 失配时尝试下一把”策略。
+   */
+  private shouldFailoverToNextKey(code: ErrorCode): boolean {
+    return (
+      code === ErrorCode.RATE_LIMITED ||
+      code === ErrorCode.UPSTREAM_TIMEOUT ||
+      code === ErrorCode.UNAUTHORIZED_KEY ||
+      code === ErrorCode.INVALID_REQUEST ||
+      code === ErrorCode.INTERNAL_ERROR
+    );
+  }
+
+  /**
    * 将上游异常映射为网关标准错误码，避免将厂商细节直接暴露给调用方。
    */
   private normalizeUpstreamError(error: unknown): {
@@ -733,6 +908,7 @@ export class ChatService {
     httpStatus: HttpStatus;
     statusCode: number;
   } {
+    const upstreamDetail = this.extractAxiosErrorDetail(error);
     if (error.code === 'ECONNABORTED') {
       return {
         code: ErrorCode.UPSTREAM_TIMEOUT,
@@ -754,7 +930,9 @@ export class ChatService {
     if (statusCode === 429) {
       return {
         code: ErrorCode.RATE_LIMITED,
-        message: '上游限流，请稍后重试',
+        message: upstreamDetail
+          ? `上游限流，请稍后重试（${upstreamDetail}）`
+          : '上游限流，请稍后重试',
         httpStatus: HttpStatus.TOO_MANY_REQUESTS,
         statusCode,
       };
@@ -767,12 +945,35 @@ export class ChatService {
         statusCode,
       };
     }
+    // 上游 5xx 通常是暂时性服务异常，补充状态码与简要详情可显著提升排障效率。
+    const serverErrorMessage = upstreamDetail
+      ? `上游服务异常（HTTP ${statusCode}，${upstreamDetail}）`
+      : `上游服务异常（HTTP ${statusCode}）`;
     return {
       code: ErrorCode.INTERNAL_ERROR,
-      message: '上游服务异常',
+      message: serverErrorMessage,
       httpStatus: HttpStatus.BAD_GATEWAY,
       statusCode,
     };
+  }
+
+  /**
+   * 提取并裁剪上游错误详情，便于排查参数问题且避免日志泄露敏感信息。
+   */
+  private extractAxiosErrorDetail(error: AxiosError): string {
+    const data = error.response?.data;
+    if (!data) return '';
+    let detail = '';
+    if (typeof data === 'string') {
+      detail = data;
+    } else if (typeof data === 'object') {
+      const body = data as {
+        error?: { message?: string; code?: string };
+        message?: string;
+      };
+      detail = body.error?.message || body.message || body.error?.code || '';
+    }
+    return detail.replace(/\s+/g, ' ').trim().slice(0, 120);
   }
 
   private sleep(ms: number): Promise<void> {
@@ -817,8 +1018,15 @@ export class ChatService {
     const key = await this.prisma.llmKey.findFirst({
       where: {
         provider: targetProvider,
-        status: 'active',
-        OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: now } }],
+        AND: [
+          {
+            OR: [
+              { status: 'active' },
+              { status: 'cooldown', cooldownUntil: { lte: now } },
+            ],
+          },
+          { OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: now } }] },
+        ],
       },
       orderBy: [{ healthScore: 'desc' }, { lastUsedAt: 'asc' }, { weight: 'desc' }],
     });
@@ -829,6 +1037,16 @@ export class ChatService {
         `provider=${targetProvider} 无可用 key，无法拉取模型列表`,
         HttpStatus.SERVICE_UNAVAILABLE,
       );
+    }
+
+    if (key.status === 'cooldown') {
+      await this.prisma.llmKey.update({
+        where: { id: key.id },
+        data: {
+          status: 'active',
+          cooldownUntil: null,
+        },
+      });
     }
 
     const apiKey = this.infraService.decryptSecret(key.apiKeyCipher);

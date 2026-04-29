@@ -20,6 +20,7 @@ export class AdminController {
   @ApiOperation({ summary: '新增 API Key' })
   async createKey(@Body() dto: CreateKeyDto) {
     const key = await this.adminService.createKey({
+      name: dto.name,
       provider: dto.provider,
       apiKey: dto.api_key,
       weight: dto.weight,

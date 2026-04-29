@@ -31,6 +31,7 @@ export type KeyStatus = 'active' | 'cooldown' | 'disabled';
 
 export interface AdminKey {
   id: string;
+  name?: string | null;
   provider: string;
   apiKeyMask: string;
   status: KeyStatus;
@@ -58,12 +59,60 @@ export interface ConversationSummary {
   updatedAt: string;
 }
 
+function extractDeltaFromUpstreamPayload(parsed: unknown): string {
+  if (Array.isArray(parsed)) {
+    return parsed.map((item) => extractDeltaFromUpstreamPayload(item)).join('');
+  }
+  if (!parsed || typeof parsed !== 'object') return '';
+  const data = parsed as {
+    choices?: Array<{ delta?: { content?: string } }>;
+    type?: string;
+    delta?: { text?: string };
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    response?: { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+  };
+
+  const openaiDelta = data.choices?.[0]?.delta?.content;
+  if (openaiDelta) return openaiDelta;
+
+  if (data.type === 'content_block_delta' && data.delta?.text) {
+    return data.delta.text;
+  }
+
+  const geminiCandidates = data.candidates || data.response?.candidates || [];
+  const geminiText = geminiCandidates
+    .flatMap((item) => item.content?.parts || [])
+    .map((item) => item.text || '')
+    .join('');
+  return geminiText;
+}
+
+function extractSseDataPayload(event: string): string | null {
+  const lines = event
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const dataLines = lines.filter((item) => item.startsWith('data:'));
+  if (!dataLines.length) return null;
+  const data = dataLines.map((line) => line.replace(/^data:\s*/, '').trim()).join('\n');
+  return data || null;
+}
+
+function extractSseErrorMessage(parsed: unknown): string {
+  if (!parsed || typeof parsed !== 'object') return '';
+  const data = parsed as { error?: string | { message?: string }; message?: string };
+  if (typeof data.error === 'string') return data.error;
+  if (data.error && typeof data.error === 'object') return data.error.message || '';
+  return data.message || '';
+}
+
 export const api = {
   listKeys: async () => {
     const result = await request<{ data: AdminKey[] }>('/v1/admin/keys');
     return result.data;
   },
   createKey: async (payload: {
+    name: string;
     provider: string;
     api_key: string;
     weight?: number;
@@ -95,6 +144,7 @@ export const api = {
   },
   sendChat: async (payload: {
     conversation_id: string;
+    provider?: string;
     model: string;
     stream: boolean;
     messages: ChatMessage[];
@@ -111,6 +161,7 @@ export const api = {
   sendChatStream: async (
     payload: {
       conversation_id: string;
+      provider?: string;
       model: string;
       stream: boolean;
       messages: ChatMessage[];
@@ -137,24 +188,39 @@ export const api = {
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
+    const processSseEvent = (event: string): boolean => {
+      const data = extractSseDataPayload(event);
+      if (!data) return false;
+      if (data === '[DONE]') return true;
+      const parsed = JSON.parse(data) as unknown;
+      const errorMessage = extractSseErrorMessage(parsed);
+      if (errorMessage) {
+        throw {
+          code: 'CHAT_STREAM_ERROR',
+          message: errorMessage,
+        } as ApiError;
+      }
+      const delta = extractDeltaFromUpstreamPayload(parsed);
+      if (delta) {
+        onDelta(delta);
+      }
+      return false;
+    };
 
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      const events = buffer.split('\n\n');
+      const events = buffer.split(/\r?\n\r?\n/);
       buffer = events.pop() || '';
 
       for (const event of events) {
-        const line = event
-          .split('\n')
-          .find((item) => item.startsWith('data:'));
-        if (!line) continue;
-        const data = line.replace(/^data:\s*/, '').trim();
-        if (data === '[DONE]') return;
-        const parsed = JSON.parse(data) as { delta?: string };
-        if (parsed.delta) onDelta(parsed.delta);
+        const doneByEvent = processSseEvent(event);
+        if (doneByEvent) return;
       }
+    }
+    if (buffer.trim()) {
+      processSseEvent(buffer);
     }
   },
   listModels: async (provider?: string) => {

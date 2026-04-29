@@ -22,6 +22,11 @@ export class ChatCompletionsDto {
   @IsString()
   model!: string;
 
+  @ApiProperty({ example: 'openai', required: false })
+  @IsOptional()
+  @IsString()
+  provider?: string;
+
   @ApiProperty({ type: [ChatMessageDto] })
   @IsArray()
   @ValidateNested({ each: true })

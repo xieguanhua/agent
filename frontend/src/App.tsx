@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   App as AntApp,
-  Alert,
   Layout,
   Menu,
   Typography,
+  message,
 } from 'antd';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -33,6 +33,7 @@ const ACTIVE_CONVERSATION_ID_STORAGE_KEY = 'active-conversation-id';
 function App() {
   const location = useLocation();
   const navigate = useNavigate();
+  const [messageApi, contextHolder] = message.useMessage();
   const [error, setError] = useState('');
   const [activeConversationId, setActiveConversationId] = useState(() => {
     if (typeof window === 'undefined') return '';
@@ -48,8 +49,15 @@ function App() {
     localStorage.removeItem(ACTIVE_CONVERSATION_ID_STORAGE_KEY);
   }, [activeConversationId]);
 
+  useEffect(() => {
+    if (!error) return;
+    messageApi.error(error);
+    setError('');
+  }, [error, messageApi]);
+
   return (
     <AntApp>
+      {contextHolder}
       <Layout className="app-layout">
         <Sider width={220} theme="light" className="app-sider">
           <div className="brand">LLM Gateway</div>
@@ -71,18 +79,6 @@ function App() {
             </Typography.Title>
           </Header>
           <Content className="app-content">
-            {error ? (
-              <Alert
-                type="error"
-                showIcon
-                closable
-                message="请求异常"
-                description={error}
-                onClose={() => setError('')}
-                style={{ marginBottom: 12 }}
-              />
-            ) : null}
-
             <Routes>
               <Route path="/" element={<Navigate to="/keys" replace />} />
               <Route path="/keys" element={<KeyManagementPage onError={setError} />} />

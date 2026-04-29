@@ -21,6 +21,7 @@ interface Props {
 
 const PROVIDER_OPTIONS = ['gemini', 'openai', 'anthropic'] as const;
 type KeyFormValues = {
+  name: string;
   provider: string;
   customProvider?: string;
   api_key: string;
@@ -61,6 +62,7 @@ export function KeyManagementPage({ onError }: Props) {
       const provider =
         values.provider === '__custom__' ? values.customProvider?.trim() || '' : values.provider;
       await api.createKey({
+        name: values.name.trim(),
         provider,
         api_key: values.api_key,
         weight: values.weight,
@@ -115,6 +117,7 @@ export function KeyManagementPage({ onError }: Props) {
           form={form}
           layout="vertical"
           initialValues={{
+            name: '',
             provider: 'gemini',
             api_key: '',
             weight: 1,
@@ -125,6 +128,13 @@ export function KeyManagementPage({ onError }: Props) {
           onFinish={onSubmit}
         >
           <div className="form-grid">
+            <Form.Item
+              label="Key 名称"
+              name="name"
+              rules={[{ required: true, message: '请输入 Key 名称' }]}
+            >
+              <Input maxLength={64} placeholder="例如：生产-gemini-01" />
+            </Form.Item>
             <Form.Item label="Provider" name="provider" rules={[{ required: true }]}>
               <Select
                 options={[
@@ -185,6 +195,7 @@ export function KeyManagementPage({ onError }: Props) {
           pagination={{ pageSize: 8 }}
           locale={{ emptyText: '暂无 Key，先新增一条。' }}
           columns={[
+            { title: '名称', dataIndex: 'name', render: (value?: string | null) => value || '-' },
             { title: 'Provider', dataIndex: 'provider' },
             { title: 'Mask', dataIndex: 'apiKeyMask' },
             {
