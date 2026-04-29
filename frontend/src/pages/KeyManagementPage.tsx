@@ -5,6 +5,7 @@ import {
   Form,
   Input,
   InputNumber,
+  Modal,
   Popconfirm,
   Select,
   Space,
@@ -38,6 +39,9 @@ export function KeyManagementPage({ onError }: Props) {
   const [submitting, setSubmitting] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState('');
   const [form] = Form.useForm<KeyFormValues>();
+  const [editForm] = Form.useForm<KeyFormValues>();
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [editSubmitting, setEditSubmitting] = useState(false);
 
   const load = async () => {
     try {
@@ -46,7 +50,11 @@ export function KeyManagementPage({ onError }: Props) {
       setKeys(list);
     } catch (error) {
       const err = error as { code?: string; message?: string };
-      onError(`${err.code || 'LIST_KEYS_FAILED'}: ${err.message || '加载 Key 列表失败'}`);
+      onError(
+        `${err.code || 'LIST_KEYS_FAILED'}: ${
+          err.message || '加载 Key 列表失败'
+        }`,
+      );
     } finally {
       setLoading(false);
     }
@@ -60,7 +68,9 @@ export function KeyManagementPage({ onError }: Props) {
     try {
       setSubmitting(true);
       const provider =
-        values.provider === '__custom__' ? values.customProvider?.trim() || '' : values.provider;
+        values.provider === '__custom__'
+          ? values.customProvider?.trim() || ''
+          : values.provider;
       await api.createKey({
         name: values.name.trim(),
         provider,
@@ -75,7 +85,9 @@ export function KeyManagementPage({ onError }: Props) {
       await load();
     } catch (error) {
       const err = error as { code?: string; message?: string };
-      onError(`${err.code || 'CREATE_KEY_FAILED'}: ${err.message || '新增失败'}`);
+      onError(
+        `${err.code || 'CREATE_KEY_FAILED'}: ${err.message || '新增失败'}`,
+      );
     } finally {
       setSubmitting(false);
     }
@@ -89,7 +101,11 @@ export function KeyManagementPage({ onError }: Props) {
       await load();
     } catch (error) {
       const err = error as { code?: string; message?: string };
-      onError(`${err.code || 'UPDATE_STATUS_FAILED'}: ${err.message || '状态更新失败'}`);
+      onError(
+        `${err.code || 'UPDATE_STATUS_FAILED'}: ${
+          err.message || '状态更新失败'
+        }`,
+      );
     } finally {
       setActionLoadingId('');
     }
@@ -103,9 +119,63 @@ export function KeyManagementPage({ onError }: Props) {
       await load();
     } catch (error) {
       const err = error as { code?: string; message?: string };
-      onError(`${err.code || 'DELETE_KEY_FAILED'}: ${err.message || '删除失败'}`);
+      onError(
+        `${err.code || 'DELETE_KEY_FAILED'}: ${err.message || '删除失败'}`,
+      );
     } finally {
       setActionLoadingId('');
+    }
+  };
+
+  const openEditModal = (item: AdminKey) => {
+    setEditingKeyId(item.id);
+    const isPresetProvider = PROVIDER_OPTIONS.includes(
+      item.provider as (typeof PROVIDER_OPTIONS)[number],
+    );
+    editForm.setFieldsValue({
+      name: item.name || '',
+      provider: isPresetProvider ? item.provider : '__custom__',
+      customProvider: isPresetProvider ? '' : item.provider,
+      api_key: '',
+      weight: item.weight,
+      rpm_limit: item.rpmLimit || undefined,
+      tpm_limit: item.tpmLimit || undefined,
+      daily_limit: item.dailyLimit || undefined,
+    });
+  };
+
+  const closeEditModal = () => {
+    setEditingKeyId(null);
+    editForm.resetFields();
+  };
+
+  const onSubmitEdit = async (values: KeyFormValues) => {
+    if (!editingKeyId) return;
+    try {
+      setEditSubmitting(true);
+      const provider =
+        values.provider === '__custom__'
+          ? values.customProvider?.trim() || ''
+          : values.provider;
+      await api.updateKey(editingKeyId, {
+        name: values.name.trim(),
+        provider,
+        api_key: values.api_key?.trim() ? values.api_key : undefined,
+        weight: values.weight,
+        rpm_limit: values.rpm_limit,
+        tpm_limit: values.tpm_limit,
+        daily_limit: values.daily_limit,
+      });
+      messageApi.success('编辑 Key 成功');
+      closeEditModal();
+      await load();
+    } catch (error) {
+      const err = error as { code?: string; message?: string };
+      onError(
+        `${err.code || 'UPDATE_KEY_FAILED'}: ${err.message || '编辑失败'}`,
+      );
+    } finally {
+      setEditSubmitting(false);
     }
   };
 
@@ -135,10 +205,17 @@ export function KeyManagementPage({ onError }: Props) {
             >
               <Input maxLength={64} placeholder="例如：生产-gemini-01" />
             </Form.Item>
-            <Form.Item label="Provider" name="provider" rules={[{ required: true }]}>
+            <Form.Item
+              label="Provider"
+              name="provider"
+              rules={[{ required: true }]}
+            >
               <Select
                 options={[
-                  ...PROVIDER_OPTIONS.map((item) => ({ label: item, value: item })),
+                  ...PROVIDER_OPTIONS.map((item) => ({
+                    label: item,
+                    value: item,
+                  })),
                   { label: '自定义输入...', value: '__custom__' },
                 ]}
                 placeholder="请选择 provider"
@@ -150,7 +227,9 @@ export function KeyManagementPage({ onError }: Props) {
                   <Form.Item
                     label="自定义 Provider"
                     name="customProvider"
-                    rules={[{ required: true, message: '请输入自定义 provider' }]}
+                    rules={[
+                      { required: true, message: '请输入自定义 provider' },
+                    ]}
                   >
                     <Input placeholder="输入自定义 provider" />
                   </Form.Item>
@@ -195,7 +274,11 @@ export function KeyManagementPage({ onError }: Props) {
           pagination={{ pageSize: 8 }}
           locale={{ emptyText: '暂无 Key，先新增一条。' }}
           columns={[
-            { title: '名称', dataIndex: 'name', render: (value?: string | null) => value || '-' },
+            {
+              title: '名称',
+              dataIndex: 'name',
+              render: (value?: string | null) => value || '-',
+            },
             { title: 'Provider', dataIndex: 'provider' },
             { title: 'Mask', dataIndex: 'apiKeyMask' },
             {
@@ -203,7 +286,8 @@ export function KeyManagementPage({ onError }: Props) {
               dataIndex: 'status',
               render: (status: KeyStatus) => {
                 if (status === 'active') return <Tag color="green">active</Tag>;
-                if (status === 'cooldown') return <Tag color="gold">cooldown</Tag>;
+                if (status === 'cooldown')
+                  return <Tag color="gold">cooldown</Tag>;
                 return <Tag>disabled</Tag>;
               },
             },
@@ -216,10 +300,16 @@ export function KeyManagementPage({ onError }: Props) {
                     size="small"
                     loading={actionLoadingId === item.id}
                     onClick={() =>
-                      changeStatus(item.id, item.status === 'active' ? 'disabled' : 'active')
+                      changeStatus(
+                        item.id,
+                        item.status === 'active' ? 'disabled' : 'active',
+                      )
                     }
                   >
                     {item.status === 'active' ? '禁用' : '启用'}
+                  </Button>
+                  <Button size="small" onClick={() => openEditModal(item)}>
+                    编辑
                   </Button>
                   <Button
                     size="small"
@@ -234,7 +324,11 @@ export function KeyManagementPage({ onError }: Props) {
                     cancelText="取消"
                     onConfirm={() => deleteKey(item.id)}
                   >
-                    <Button danger size="small" loading={actionLoadingId === item.id}>
+                    <Button
+                      danger
+                      size="small"
+                      loading={actionLoadingId === item.id}
+                    >
                       删除
                     </Button>
                   </Popconfirm>
@@ -244,6 +338,72 @@ export function KeyManagementPage({ onError }: Props) {
           ]}
         />
       </Card>
+      <Modal
+        title="编辑 Key"
+        open={Boolean(editingKeyId)}
+        onCancel={closeEditModal}
+        onOk={() => void editForm.submit()}
+        confirmLoading={editSubmitting}
+        destroyOnClose
+      >
+        <Form form={editForm} layout="vertical" onFinish={onSubmitEdit}>
+          <Form.Item
+            label="Key 名称"
+            name="name"
+            rules={[{ required: true, message: '请输入 Key 名称' }]}
+          >
+            <Input maxLength={64} placeholder="例如：生产-gemini-01" />
+          </Form.Item>
+          <Form.Item
+            label="Provider"
+            name="provider"
+            rules={[{ required: true }]}
+          >
+            <Select
+              options={[
+                ...PROVIDER_OPTIONS.map((item) => ({
+                  label: item,
+                  value: item,
+                })),
+                { label: '自定义输入...', value: '__custom__' },
+              ]}
+              placeholder="请选择 provider"
+            />
+          </Form.Item>
+          <Form.Item shouldUpdate noStyle>
+            {() =>
+              editForm.getFieldValue('provider') === '__custom__' ? (
+                <Form.Item
+                  label="自定义 Provider"
+                  name="customProvider"
+                  rules={[{ required: true, message: '请输入自定义 provider' }]}
+                >
+                  <Input placeholder="输入自定义 provider" />
+                </Form.Item>
+              ) : null
+            }
+          </Form.Item>
+          <Form.Item label="新 API Key（可选）" name="api_key">
+            <Input.Password autoComplete="off" placeholder="不填则保持原值" />
+          </Form.Item>
+          <Form.Item
+            label="权重"
+            name="weight"
+            rules={[{ required: true, message: '请输入权重' }]}
+          >
+            <InputNumber min={1} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item label="RPM 上限" name="rpm_limit">
+            <InputNumber min={1} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item label="TPM 上限" name="tpm_limit">
+            <InputNumber min={1} style={{ width: '100%' }} />
+          </Form.Item>
+          <Form.Item label="日上限" name="daily_limit">
+            <InputNumber min={1} style={{ width: '100%' }} />
+          </Form.Item>
+        </Form>
+      </Modal>
     </Space>
   );
 }

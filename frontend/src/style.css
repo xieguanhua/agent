@@ -124,6 +124,11 @@ body {
 
 .conversation-desc {
   color: #667085;
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .chat-config-bar {

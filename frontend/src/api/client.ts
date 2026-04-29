@@ -4,7 +4,8 @@ export interface ApiError {
 }
 
 const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') || 'http://127.0.0.1:3000';
+  import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') ||
+  'http://127.0.0.1:3000';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE_URL}${path}`, {
@@ -69,7 +70,9 @@ function extractDeltaFromUpstreamPayload(parsed: unknown): string {
     type?: string;
     delta?: { text?: string };
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    response?: { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+    response?: {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
   };
 
   const openaiDelta = data.choices?.[0]?.delta?.content;
@@ -94,15 +97,21 @@ function extractSseDataPayload(event: string): string | null {
     .filter(Boolean);
   const dataLines = lines.filter((item) => item.startsWith('data:'));
   if (!dataLines.length) return null;
-  const data = dataLines.map((line) => line.replace(/^data:\s*/, '').trim()).join('\n');
+  const data = dataLines
+    .map((line) => line.replace(/^data:\s*/, '').trim())
+    .join('\n');
   return data || null;
 }
 
 function extractSseErrorMessage(parsed: unknown): string {
   if (!parsed || typeof parsed !== 'object') return '';
-  const data = parsed as { error?: string | { message?: string }; message?: string };
+  const data = parsed as {
+    error?: string | { message?: string };
+    message?: string;
+  };
   if (typeof data.error === 'string') return data.error;
-  if (data.error && typeof data.error === 'object') return data.error.message || '';
+  if (data.error && typeof data.error === 'object')
+    return data.error.message || '';
   return data.message || '';
 }
 
@@ -125,6 +134,23 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+  updateKey: async (
+    id: string,
+    payload: {
+      name?: string;
+      provider?: string;
+      api_key?: string;
+      weight?: number;
+      rpm_limit?: number;
+      tpm_limit?: number;
+      daily_limit?: number;
+    },
+  ) => {
+    return request<{ data: AdminKey }>(`/v1/admin/keys/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
   updateKeyStatus: async (id: string, status: KeyStatus) => {
     return request<{ data: AdminKey }>(`/v1/admin/keys/${id}/status`, {
       method: 'PATCH',
@@ -136,7 +162,10 @@ export const api = {
       method: 'DELETE',
     });
   },
-  createConversation: async (payload?: { tenantId?: string; userId?: string }) => {
+  createConversation: async (payload?: {
+    tenantId?: string;
+    userId?: string;
+  }) => {
     return request<{ data: { id: string } }>('/v1/conversations', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
@@ -152,7 +181,10 @@ export const api = {
     return request<{
       id: string;
       conversation_id: string;
-      choices: Array<{ index: number; message: { role: string; content: string } }>;
+      choices: Array<{
+        index: number;
+        message: { role: string; content: string };
+      }>;
     }>('/v1/chat/completions', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -225,7 +257,9 @@ export const api = {
   },
   listModels: async (provider?: string) => {
     const query = provider ? `?provider=${encodeURIComponent(provider)}` : '';
-    const result = await request<{ data: ModelListResponse }>(`/v1/chat/models${query}`);
+    const result = await request<{ data: ModelListResponse }>(
+      `/v1/chat/models${query}`,
+    );
     return result.data;
   },
   listProviders: async () => {
@@ -239,15 +273,23 @@ export const api = {
     return result.data;
   },
   deleteConversation: async (conversationId: string) => {
-    const result = await request<{ data: { id: string } }>(`/v1/conversations/${conversationId}`, {
-      method: 'DELETE',
-    });
+    const result = await request<{ data: { id: string } }>(
+      `/v1/conversations/${conversationId}`,
+      {
+        method: 'DELETE',
+      },
+    );
     return result.data;
   },
   getConversationMessages: async (conversationId: string, limit = 100) => {
-    const result = await request<{ data: Array<{ id: string; role: string; content: string; createdAt: string }> }>(
-      `/v1/conversations/${conversationId}/messages?limit=${limit}`,
-    );
+    const result = await request<{
+      data: Array<{
+        id: string;
+        role: string;
+        content: string;
+        createdAt: string;
+      }>;
+    }>(`/v1/conversations/${conversationId}/messages?limit=${limit}`);
     return result.data;
   },
 };
